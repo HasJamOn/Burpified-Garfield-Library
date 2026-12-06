@@ -21,6 +21,7 @@ v3 changes over v2 (local-first):
 Usage:  python build_burp_page.py            (writes archive/burp.html)
 """
 import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -441,7 +442,14 @@ def main() -> None:
     assert "/*==LOGIC==*/" in html and "/*==END LOGIC==*/" in html, "guard: logic markers missing"
     assert "voting-client.js" in html, "guard: sync client not wired"
     OUT.write_text(html, encoding="utf-8")
-    print(f"wrote {OUT} ({OUT.stat().st_size:,} bytes)")
+    # The committed page carries the shared site theme (FOUC script, theme.css,
+    # theme.js — see scripts/inject_theme.py). Apply it here so regenerating
+    # the page is a true no-op against the committed file; CI's drift check
+    # ("Generated burp.html is up to date") depends on build alone being enough.
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from inject_theme import inject_file
+    injected = inject_file(OUT, ROOT)
+    print(f"wrote {OUT} ({OUT.stat().st_size:,} bytes); theme injected: {injected}")
 
 
 if __name__ == "__main__":
