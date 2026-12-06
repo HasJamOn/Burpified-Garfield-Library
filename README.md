@@ -1,0 +1,117 @@
+# Burpified Garfield Archive
+
+**[🌐 View the live archive](https://hasjamon.github.io/Burpified-Garfield-Library/)**
+
+A static archive of Garfield strips (1978&ndash;2026, 17,699 strips) in which the
+**last panel of every strip is replaced with a panel of Garfield burping eight times.** plus
+lightweight voting pages built on plain static HTML.
+
+> **Parody / transformative work.** This project is not affiliated with, endorsed
+> by, or authorized by Jim Davis, Paws, Inc., or GoComics. Garfield &copy; Jim Davis.
+> See [Copyright &amp; Takedown](archive/copyright.html) for rights and removal
+> information.
+
+## What's in the repo
+
+```
+index.html            # redirect stub -> archive/index.html
+archive/
+  index.html          # archive index, 1978-2026
+  YYYY/YYYY-MM.html   # month pages, one per month
+  YYYY/strips/*.png   # burpified strips
+  burp.html           # "Burp vs. Burp" random-duel voting arena
+  behind-the-burps.html # process/craft/transparency page ("Behind the Burps")
+  copyright.html      # rights & takedown info
+  privacy.html        # privacy notice (no analytics, salted IP dedup only)
+assets/js/
+  voting-client.js    # shared voting sync client (used by every page)
+worker/               # Cloudflare Worker source for the voting backend
+  src/index.js        # tally API: /vote /duel /duel-pair /month /leaderboard
+last_panel.png        # the replacement BURP panel artwork
+elements/             # alpha cutouts used to compose the panel
+recreate_garfield_archive.py  # main archive build pipeline
+build_burp_page.py    # generates archive/burp.html (edit this, not the HTML)
+scripts/              # helper scripts (seed_d1.py, test_burp_logic.js)
+scripts/legacy/       # one-off historical fixes + superseded page-injection
+                      #   helpers (the generators emit the voting markup natively)
+_headers              # Cloudflare Pages cache policy (copy lives in archive/ too)
+.github/workflows/    # CI: node tests + python compile on push/PR
+GOAL.md               # full project spec & decision log
+```
+
+**No original strips are included or retrievable from this repository.** The
+source images are never committed, and the scripts that once fetched them have
+been deliberately removed.
+
+## Features
+
+- Every strip's final panel replaced with the BURP panel (aspect-fit via local
+  diffusion outpaint masters; no per-strip AI at render time).
+- "Does it *Burp*?" vote buttons on every strip page and a random-duel arena
+  ("Burp vs. Burp") with leaderboards. Votes are synced to a shared
+  Cloudflare Worker + D1 backend (`worker/` via `assets/js/voting-client.js`):
+  the server is the source of truth for tallies, duels are HMAC-signed bouts,
+  and each browser identity (anonymous id, stored in `localStorage`) gets one
+  vote per strip, deduped server-side.
+- Anti-spam: a hidden honeypot field on every voting page (filled = silently
+  ignored by the server), per-connection rate limiting, and a global daily
+  quota with a friendly "resets 00:00 UTC" banner. If the Worker is unreachable
+  nothing breaks &mdash; pages fall back to local display and votes simply
+  don't sync.
+- "Copyright &amp; Takedown" link in the footer of every page.
+
+## Rebuilding
+
+The pipeline is fully local and offline:
+
+```bash
+python recreate_garfield_archive.py \
+    --panel last_panel.png --output-dir archive \
+    --input-dir <dir-with-your-source-strips> [--masters-dir masters/]
+```
+
+Source strips must be supplied locally via `--input-dir`; this repository does
+not ship (and will not ship) any code that downloads the copyrighted originals.
+`build_burp_page.py` regenerates the voting arena (`archive/burp.html` is
+generator-built &mdash; never edit it by hand). One-off historical scripts live
+in `scripts/legacy/`. See `GOAL.md` for the full spec and decision history.
+
+## Deployment
+
+- **GitHub Pages (current live host):** serves the **repo root**; `index.html`
+  is a redirect stub to `archive/index.html`. Push to `main` and Pages updates.
+- **Cloudflare Pages (planned/parallel):** deploy the **repo root** as the
+  output directory —
+  `npx wrangler pages deploy . --project-name burpified-archive`.
+  Every relative asset path assumes this root (`archive/burp.html` →
+  `../assets/js/voting-client.js`, month pages → `../../assets/js/...`), and
+  the root `_headers` file carries the cache policy (`*` patterns match nested
+  paths). `archive/_headers` is a byte-identical mirror kept only in case
+  `archive/` is ever deployed as its own Pages root — keep the two in sync.
+- **File-count ceiling:** the repo tracks ~18,400 files (17,699 strip PNGs +
+  583 month pages + assets/scripts), close to Cloudflare Pages' **20,000-file
+  per-deployment ceiling**. Do not add generated content (masters, raw panels,
+  test fixtures) to the deploy tree — put anything new in a separate bucket or
+  repo.
+- **Worker:** deployed separately with `wrangler deploy` from `worker/` (see
+  `worker/wrangler.toml`); the Pages site never deploys the backend.
+
+## Voting backend & tests
+
+The voting worker is deployed separately (Cloudflare Workers + D1); its URL is
+configured in `assets/js/voting-client.js`. To validate client/worker wiring
+after changes:
+
+```bash
+python build_burp_page.py        # regenerate archive/burp.html
+node scripts/test_burp_logic.js  # unit tests: queue, flush, honeypot, duel
+                                 # tokens, /health, migration, image guards,
+                                 # page + deploy-config wiring
+```
+
+## Rights &amp; contact
+
+Questions, takedown requests, or rights inquiries:
+**[hasjamon@outlook.com](mailto:hasjamon@outlook.com)**
+Valid requests are actioned promptly &mdash; typically by removing or further
+altering the identified strip(s).

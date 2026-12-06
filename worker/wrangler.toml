@@ -1,0 +1,42 @@
+# Cloudflare Worker: shared voting backend for Burpified-Garfield-Library
+# Deploy:  npx wrangler deploy   (from this folder)
+#
+# One-time setup (already scripted in the session that built this):
+#   npx wrangler d1 create burp-votes          -> paste database_id below
+#   npx wrangler d1 execute burp-votes --remote --file schema.sql
+#   python scripts/seed_d1.py                  -> seeds 17,699 strip rows
+#   echo <32-byte-hex> | npx wrangler secret put SALT
+
+name = "burp-votes"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "burp-votes"
+database_id = "145aa5f3-dc0d-4d2a-98ec-38390b52cb32"
+
+# Edge rate limiting: max 30 vote/duel writes per minute per IP.
+# (Rate-limit bindings are "unsafe" in local dev - the Worker degrades
+#  gracefully to dedup-only when the binding is absent.)
+[[ratelimits]]
+name = "VOTE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+
+[vars]
+# Actual strip count on the site (1978-06-19 .. 2026-xx). Kept in sync by
+# scripts/seed_d1.py output; used for random pair picking in the Worker.
+TOTAL_STRIPS = "17699"
+# CORS origin policy. Empty = built-in allowlist (burp-votes-web.pages.dev,
+# hasjamon.github.io, http://localhost:* and http://127.0.0.1:*). Set a
+# comma-separated list to override exactly, or "*" to explicitly opt into
+# open CORS. Unlisted origins get no Access-Control-Allow-Origin header.
+ALLOWED_ORIGIN = ""
+
+# SALT is a secret, never a var:  npx wrangler secret put SALT
+
+# Workers Observability: request logs/metrics/traces in the Cloudflare dashboard.
+[observability]
+enabled = true
+head_sampling_rate = 1.0

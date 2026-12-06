@@ -1,0 +1,25 @@
+# Cloudflare Pages cache policy.
+# Byte-identical copies live at the repo root and in archive/ (CI enforces
+# `diff -u _headers archive/_headers`): Pages only reads `_headers` from the
+# deploy output root, and the documented deployment root is the REPO ROOT
+# (`npx wrangler pages deploy .`). All relative asset paths assume the repo-root
+# deploy (archive/burp.html -> ../assets/js/voting-client.js), so archive/_headers
+# is a safety copy in case `archive/` is ever deployed on its own. "*" in path
+# patterns matches nested paths, so the rules below cover every strip image,
+# page and script in the tree.
+#
+# Strip images: fixed content, dated filenames -> cache for a year, immutable.
+/*.png
+  Cache-Control: public, max-age=31536000, immutable
+/archive/*/*.png
+  Cache-Control: public, max-age=31536000, immutable
+
+# HTML pages: revalidate often so archive/leaderboard changes propagate.
+/*.html
+  Cache-Control: public, max-age=300, must-revalidate
+
+# Voting client: must propagate updates within minutes, not days.
+/*.js
+  Cache-Control: public, max-age=300, must-revalidate
+/assets/js/*.js
+  Cache-Control: public, max-age=300, must-revalidate

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <script>try{var _t=localStorage.getItem("burpTheme");if(_t==="dark"||(_t===null&&(localStorage.getItem("burpDark.v1")==="1"||(window.matchMedia&&matchMedia("(prefers-color-scheme: dark)").matches))))document.documentElement.classList.add("dark");}catch(e){}</script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Behind the Burps - Burpified Garfield comics archive</title>
+  <style>
+    body { font-family: Georgia, serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; background: #fafafa; color: #222; line-height: 1.55; }
+    .site-header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 0.75rem 1rem; padding: 0.75rem 1rem; margin-bottom: 1.5rem;
+      background: #fff; border: 1px solid #ddd; border-radius: 10px;
+      box-shadow: 0 1px 3px rgba(0,0,0,.05);
+    }
+    .site-header .brand { font-weight: bold; font-size: 1.05rem; color: #222; text-decoration: none; }
+    .site-header .brand:hover { color: #1565c0; }
+    .site-header .nav-links { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.75rem; }
+    .site-header .nav-links a { color: #0645ad; text-decoration: none; padding: 0.32rem 0.6rem; border-radius: 6px; font-size: 0.94rem; }
+    .site-header .nav-links a:hover { background: #eef4ff; }
+    .site-header .nav-links a.nav-cta {
+      color: #fff; font-weight: bold; padding: 0.42rem 0.9rem; border-radius: 8px;
+      background: linear-gradient(180deg, #2176d2, #1565c0);
+      box-shadow: 0 2px 5px rgba(21,101,192,.28);
+    }
+    .site-header .nav-links a.nav-cta:hover { filter: brightness(1.08); }
+    main { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1.5rem; }
+    h1 { color: #b00; margin-top: 0; }
+    h2 { color: #b00; border-bottom: 1px solid #eee; padding-bottom: 0.3rem; }
+    a { color: #0645ad; }
+  </style>
+
+  <link rel="stylesheet" href="../assets/css/theme.css">
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="index.html">Burpified Garfield Library</a>
+    <nav class="nav-links" aria-label="Primary navigation">
+      <a href="index.html">Archive Index</a>
+      <a href="burp.html" class="nav-cta">Burp vs. Burp</a>
+      <a href="privacy.html">Privacy</a>
+      <a href="copyright.html">Copyright</a>
+      <a href="behind-the-burps.html" class="active" aria-current="page">Behind the Burps</a>
+    </nav>
+  </header>
+  <main class="doc">
+  <h1>Behind the Burps</h1>
+  <p class="subtitle" style="color:#555;">Why this exists, how it got built, and where it stands.</p>
+
+  <h2>Why I made this</h2>
+  <p>My ten-year-old daughter has read through <em>Garfield</em> and started rereading the
+  strips. I wanted to make a dumb, silly joke version for us to laugh at together, and then
+  got carried away building a whole archive around it. That&rsquo;s really all the backstory
+  there is.</p>
+
+  <h2>How it was built</h2>
+  <p>I&rsquo;m not a traditional software engineer, and I ran a local AI model (Qwen4) on my
+  own machine to help with the panel edits and site code: no cloud AI services, no API bills,
+  and no strip data sent elsewhere.</p>
+  <p>Each strip&rsquo;s final panel is replaced with an existing original <em>Garfield</em>
+  first panel used as the burp punchline bit
+  <a href="https://www.youtube.com/watch?v=H7ScLGqnPDs">JacksFilms</a> joked about, keeping the
+  strip&rsquo;s overall layout and panel flow intact, with generated pages and voting backed
+  by automated checks before deploy.</p>
+  <p>I know AI-assisted coding and AI panel edits rub plenty of people the wrong way,
+  especially anyone tired of seeing the internet flooded with low-effort AI content. I&rsquo;m
+  not asking anyone to treat AI assistance as the same thing as hand-coding or hand-drawing
+  from scratch; it was just a practical tool I used on my own computer to build a goofy side
+  project.</p>
+
+  <h2>Separate from the channel</h2>
+  <p>If you&rsquo;ve seen experimental or satirical AI Shorts on
+  <a href="https://www.youtube.com/@HasJamOn">HasJamOn</a>, treat that as its
+  own separate rabbit hole. This site is just a comic archive for laughs, so take it or
+  leave it on what&rsquo;s actually here.</p>
+
+  <h2>The fine print</h2>
+  <p>This isn&rsquo;t official and isn&rsquo;t affiliated with JacksFilms or Paws, Inc.
+  <em>Garfield</em> &copy; Jim Davis / Paws, Inc.; the strips are non-monetized and shown in
+  altered/transformative form. If you&rsquo;re a rights holder and want something taken down,
+  use the <a href="https://hasjamon.github.io/Burpified-Garfield-Library/archive/copyright.html">Copyright &amp; Takedown</a> page.</p>
+
+  <p><em>Last updated: 2026-12-06.</em></p>
+  </main>
+  <footer style="margin-top: 3rem; padding: 1.25rem 1rem; border-top: 3px solid #b00; background: #fff; text-align: center;">
+    <strong style="font-size: 1.05rem;"><a href="copyright.html" style="color: #b00;">Copyright &amp; Takedown</a></strong>
+    <br><span style="color: #555; font-size: 0.85rem;">Garfield &copy; Jim Davis / Paws, Inc. Strips shown in altered/transformative form. <a href="copyright.html">Rights &amp; removal info</a> &middot; <a href="privacy.html">Privacy</a> &middot; <a href="index.html">Archive Index</a> &middot; <a href="burp.html">Burp vs. Burp</a> &middot; <a href="behind-the-burps.html">Behind the Burps</a></span>
+  </footer>
+
+  <script src="../assets/js/theme.js" defer></script>
+</body>
+</html>

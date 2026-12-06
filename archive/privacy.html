@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <script>try{var _t=localStorage.getItem("burpTheme");if(_t==="dark"||(_t===null&&(localStorage.getItem("burpDark.v1")==="1"||(window.matchMedia&&matchMedia("(prefers-color-scheme: dark)").matches))))document.documentElement.classList.add("dark");}catch(e){}</script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy - Burpified Garfield comics archive</title>
+  <style>
+    body { font-family: Georgia, serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; background: #fafafa; color: #222; line-height: 1.55; }
+    .site-header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 0.75rem 1rem; padding: 0.75rem 1rem; margin-bottom: 1.5rem;
+      background: #fff; border: 1px solid #ddd; border-radius: 10px;
+      box-shadow: 0 1px 3px rgba(0,0,0,.05);
+    }
+    .site-header .brand { font-weight: bold; font-size: 1.05rem; color: #222; text-decoration: none; }
+    .site-header .brand:hover { color: #1565c0; }
+    .site-header .nav-links { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.75rem; }
+    .site-header .nav-links a { color: #0645ad; text-decoration: none; padding: 0.32rem 0.6rem; border-radius: 6px; font-size: 0.94rem; }
+    .site-header .nav-links a:hover { background: #eef4ff; }
+    .site-header .nav-links a.active { font-weight: bold; background: #eef4ff; color: #0b3c91; }
+    .site-header .nav-links a.nav-cta {
+      color: #fff; font-weight: bold; padding: 0.42rem 0.9rem; border-radius: 8px;
+      background: linear-gradient(180deg, #2176d2, #1565c0);
+      box-shadow: 0 2px 5px rgba(21,101,192,.28);
+    }
+    .site-header .nav-links a.nav-cta:hover { filter: brightness(1.08); }
+    main { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1.5rem; }
+    h1 { color: #b00; margin-top: 0; }
+    a { color: #0645ad; }
+  </style>
+
+  <link rel="stylesheet" href="../assets/css/theme.css">
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="index.html">Burpified Garfield Library</a>
+    <nav class="nav-links" aria-label="Primary navigation">
+      <a href="index.html">Archive Index</a>
+      <a href="burp.html" class="nav-cta">Burp vs. Burp</a>
+      <a href="privacy.html" class="active" aria-current="page">Privacy</a>
+      <a href="copyright.html">Copyright</a>
+      <a href="behind-the-burps.html">Behind the Burps</a>
+    </nav>
+  </header>
+  <main class="doc">
+  <h1>Privacy</h1>
+  <p><strong>The short version: this site does not track you, does not use cookies, and does not ask who you are.</strong></p>
+  <h2>What stays in your browser</h2>
+  <ul>
+    <li>Your "Does it Burp?" and "Burp vs. Burp" votes are stored in your own browser's <code>localStorage</code>. They never leave your device unless you vote to share them with the public tally below, and you can erase them at any time by clearing site data (or the Reset button on the Burp page).</li>
+    <li>No cookies, no analytics scripts, no fingerprinting, no third-party embeds.</li>
+  </ul>
+  <h2>What the shared voting server sees</h2>
+  <p>When you cast a vote for the public tally, the voting server (a Cloudflare Worker) receives:</p>
+  <ul>
+    <li><strong>Your IP address</strong> &mdash; used only in the moment to compute a one-way hash (salted SHA-256) that stops the same connection from voting for the same strip twice in a day. The raw IP is <em>never stored</em>; only the hash is kept, and it is deleted within 24 hours.</li>
+    <li><strong>Which strip you voted for</strong> and whether you picked a winner &mdash; that is the whole point of the vote.</li>
+    <li><strong>A random anonymous ID</strong> created in your browser (not tied to you), used only so your previously-cast local votes can be merged into the public tally once, without duplicating.</li>
+  </ul>
+  <p>Nothing else is collected: no names, no email addresses, no account, no location beyond what Cloudflare's standard edge logs may briefly hold (see Cloudflare's own privacy policy for infrastructure logs).</p>
+  <h2>Who runs this</h2>
+  <p>This is a fan-made parody archive. Questions or data concerns: <a href="mailto:hasjamon@outlook.com">hasjamon@outlook.com</a>.</p>
+  <p><em>Last updated: 2026-12-06.</em></p>
+  </main>
+  <footer style="margin-top: 3rem; padding: 1.25rem 1rem; border-top: 3px solid #b00; background: #fff; text-align: center;">
+    <strong style="font-size: 1.05rem;"><a href="copyright.html" style="color: #b00;">Copyright &amp; Takedown</a></strong>
+    <br><span style="color: #555; font-size: 0.85rem;">Garfield &copy; Jim Davis / Paws, Inc. Strips shown in altered/transformative form. <a href="copyright.html">Rights &amp; removal info</a> &middot; <a href="privacy.html">Privacy</a> &middot; <a href="index.html">Archive Index</a> &middot; <a href="burp.html">Burp vs. Burp</a> &middot; <a href="behind-the-burps.html">Behind the Burps</a></span>
+  </footer>
+
+  <script src="../assets/js/theme.js" defer></script>
+</body>
+</html>

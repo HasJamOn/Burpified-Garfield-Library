@@ -1,0 +1,62 @@
+/* Shared light/dark theme for the Burpified Garfield Library.
+ * Injected into every page by scripts/inject_theme.py; the toggle button
+ * (assets/js/theme.js) sits at the end of .site-header .nav-links on every
+ * page, and the choice persists in localStorage under "burpTheme".
+ * Pages hardcode their light colors in inline <style> blocks; this sheet is
+ * linked AFTER them, so the html.dark rules below win by source order. */
+
+:root { color-scheme: light; }
+html.dark { color-scheme: dark; }
+
+/* --- theme toggle button (injected by theme.js) --- */
+#themeToggle {
+  margin-left: 0.15rem; padding: 0.3rem 0.55rem; font-size: 0.95rem; line-height: 1;
+  border: 1px solid #ddd; background: #fff; color: #222; border-radius: 6px; cursor: pointer;
+}
+#themeToggle:hover { background: #eef4ff; }
+html.dark #themeToggle { background: #2a2f39; border-color: #3a3f4a; color: #e6e6e6; }
+html.dark #themeToggle:hover { background: #333a46; }
+
+/* --- dark palette (matches burp.html's dark variables) --- */
+html.dark body { background: #16181d; color: #e6e6e6; }
+html.dark a { color: #6ea8ff; }
+html.dark h1, html.dark h2, html.dark h3 { color: #e6e6e6; }
+/* static pages (behind/privacy/copyright) wrap content in <main class="doc">
+ * and use red headings; keep a softened red there, neutral elsewhere.
+ * index/month/burp also have <main> now, so scope these to .doc. */
+html.dark main.doc { background: #1f232b; border-color: #3a3f4a; }
+html.dark main.doc h1, html.dark main.doc h2 { color: #ff8b86; }
+html.dark main.doc h2 { border-bottom-color: #3a3f4a; }
+html.dark .box { background: #241c1c; border-color: #7a4a4a; }
+
+/* site header (every page) */
+html.dark .site-header { background: #1f232b; border-color: #3a3f4a; }
+html.dark .site-header .brand { color: #e6e6e6; }
+html.dark .site-header .brand:hover { color: #6ea8ff; }
+html.dark .site-header .nav-links a { color: #6ea8ff; }
+html.dark .site-header .nav-links a:hover { background: #2a2f39; }
+html.dark .site-header .nav-links a.active { background: #2a2f39; color: #9ec2ff; }
+
+/* archive index */
+html.dark .subtitle { color: #9aa1ad; }
+html.dark .section-title { color: #e6e6e6; }
+html.dark .feature-banner { background: #1f232b; border-color: #3a3f4a; border-left-color: #1f6feb; }
+html.dark .feature-banner h2 { color: #e6e6e6; }
+html.dark .feature-banner p { color: #9aa1ad; }
+html.dark .feature-badge { color: #8ab4f8; background: #1e2c42; }
+html.dark .years a { background: #1f232b; border-color: #3a3f4a; color: #6ea8ff; }
+html.dark .years a:hover { background: #2a2f39; border-color: #388bfd; }
+html.dark .years .empty { color: #6b7280; border-color: #3a3f4a; }
+
+/* month pages */
+html.dark .month-nav { background: #1f232b; border-color: #3a3f4a; }
+html.dark .month-nav a { color: #6ea8ff; }
+html.dark .strip { background: #1f232b; border-color: #3a3f4a; }
+html.dark .strip h3 { color: #9aa1ad; }
+html.dark .burp-tally { color: #9aa1ad; }
+
+/* footer (its colors come from inline style attributes, so !important) */
+html.dark footer { background: #1f232b !important; color: #9aa1ad; border-top-color: #b00; }
+html.dark footer span { color: #9aa1ad !important; }
+html.dark footer span a { color: #6ea8ff !important; }
+html.dark footer strong a { color: #ff8b86 !important; }

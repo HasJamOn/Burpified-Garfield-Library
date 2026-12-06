@@ -1,0 +1,929 @@
+/**
+ * burp-votes — shared voting backend for Burpified-Garfield-Library.
+ * Zero dependencies. Cloudflare Worker + D1.
+ *
+ * Routes
+ *   GET  /health
+ *   GET  /votes/:id          id = integer 1..TOTAL_STRIPS or "YYYY-MM-DD"
+ *   GET  /month/:YYYY-MM     every strip of that month + tallies (edge-cached 60s)
+ *   GET  /duel-pair          two random strips + current ratings (2 row reads)
+ *   GET  /leaderboard?type=burp|elo   top 50, edge-cached 60s
+ *   POST /vote               {strip_id|date, choice:"haha"|"no", website, anon_id?}
+ *   POST /duel               {winner_id|winner_date, loser_id|loser_date, duel_token, website, anon_id?}
+ *   POST /voted              {anon_id, ids:[...]}  -> which ids this user already voted on
+ *   POST /migrate            {anon_id, items:[...]}  <=200 items per call
+ *
+ * Quota-safety rules baked in:
+ *   - never ORDER BY RANDOM(); random ids picked in JS, WHERE id IN (?,?)
+ *   - leaderboard sorts hit idx_strips_burp_votes / idx_strips_elo + edge cache
+ *   - one vote per strip per voter, enforced server-side with TWO salted keys
+ *     claimed in one batch: SHA-256(SALT + voter + strip) (voter = anon_id or
+ *     IP fallback, 1-year TTL) AND SHA-256(SALT + IP + strip) with a 24h TTL,
+ *     so clearing localStorage or rotating anon_id cannot re-vote from the
+ *     same connection within a day. Raw IPs are never persisted, only hashes.
+ *   - probabilistic pruning of expired dedup rows (1% of requests, LIMIT 200)
+ *   - /duel-pair matchups are signed: POST /duel must return the HMAC-SHA256
+ *     duel_token (10-minute validity, random jti nonce) before any vote is
+ *     applied; the jti is claimed in the same D1 batch as the vote dedup keys,
+ *     so a replayed token costs zero extra queries and cannot double-count
+ *   - CORS is an origin allowlist (burp-votes-web.pages.dev, localhost dev,
+ *     plus https://hasjamon.github.io while the site is still on GitHub
+ *     Pages); unlisted origins get no Access-Control-Allow-Origin header
+ */
+
+const JSON_HEADERS = { "content-type": "application/json; charset=utf-8" };
+const DEDUP_TTL_SECONDS = 365 * 24 * 60 * 60; // one vote per voter per strip; matches privacy.html
+const IP_DEDUP_TTL_SECONDS = 24 * 60 * 60;   // anti-incognito key: same IP + strip, once per 24h
+const DUEL_TOKEN_TTL_SECONDS = 10 * 60;      // /duel-pair signature validity
+const PRUNE_PROBABILITY = 0.01;
+const PRUNE_LIMIT = 200;
+const ELO_K = 32;
+// Bounded Compare-And-Swap retries for concurrent duels (1 initial attempt
+// + 3 retries). Past this we surface CONFLICT_ELO instead of spinning.
+const CAS_MAX_ATTEMPTS = 4;
+const MIGRATE_MAX_ITEMS = 200;
+
+// ---------------------------------------------------------------- utilities
+
+// Origin allowlist. ALLOWED_ORIGIN env var semantics:
+//   unset/empty -> the default list below + localhost dev origins
+//   "*"         -> explicit opt-in to open CORS (echoes any origin)
+//   a,b,c       -> exact comma-separated allowlist
+const DEFAULT_ALLOWED_ORIGINS = new Set([
+  "https://burp-votes-web.pages.dev",
+  // Current GitHub Pages origin of the site. Drop once the Pages migration
+  // is the only serving origin.
+  "https://hasjamon.github.io",
+]);
+const LOCAL_ORIGIN_RE = /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/;
+
+function resolveCorsOrigin(origin, env) {
+  if (!origin || typeof origin !== "string") return null;
+  const cfg = String((env && env.ALLOWED_ORIGIN) || "").trim();
+  if (cfg === "*") return origin;
+  if (cfg) {
+    return cfg.split(",").map((s) => s.trim()).filter(Boolean).indexOf(origin) !== -1 ? origin : null;
+  }
+  if (DEFAULT_ALLOWED_ORIGINS.has(origin) || LOCAL_ORIGIN_RE.test(origin)) return origin;
+  return null;
+}
+
+// Per-request CORS headers. env.__corsOrigin is set once in fetch(); when the
+// request origin is not on the allowlist we omit the ACAO header entirely so
+// the browser blocks the read, while Vary: Origin keeps shared caches honest.
+function corsHeaders(env) {
+  const h = {
+    "access-control-allow-methods": "GET, POST, OPTIONS",
+    "access-control-allow-headers": "content-type",
+    "access-control-max-age": "86400",
+    "access-control-expose-headers": "retry-after",
+    vary: "origin",
+  };
+  if (env && env.__corsOrigin) h["access-control-allow-origin"] = env.__corsOrigin;
+  return h;
+}
+
+function json(body, status, env, extraHeaders) {
+  const headers = new Headers(JSON_HEADERS);
+  for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);
+  for (const [k, v] of Object.entries(extraHeaders || {})) headers.set(k, v);
+  return new Response(JSON.stringify(body), { status: status || 200, headers });
+}
+
+function badRequest(message, env) {
+  return json({ ok: false, code: "BAD_REQUEST", message }, 400, env);
+}
+
+// D1 / platform errors that mean "the free daily budget is gone".
+// The regex covers D1's exact quota messages ("D1_USAGE ... exceeded",
+// "rows written/read ... limit", "too many rows read") plus the platform
+// variants; every D1-touching handler funnels errors through this so they
+// map to HTTP 503 + code DAILY_QUOTA_REACHED instead of a generic 500.
+const QUOTA_ERROR_RE = /exceeded|quota|rows written|rows read|limit|usage|too many|overload|d1_usage|503/i;
+function isQuotaError(err) {
+  return QUOTA_ERROR_RE.test(String((err && (err.message || err)) + ""));
+}
+
+function invalidDuelTokenResponse(env) {
+  return json(
+    {
+      ok: false,
+      code: "INVALID_DUEL_TOKEN",
+      message:
+        "This matchup's voting token is missing, tampered with or expired. Reload the bout and try again.",
+    },
+    400,
+    env
+  );
+}
+
+function quotaResponse(env, err) {
+  if (err) logError(env, "quota", err);
+  return json(
+    {
+      ok: false,
+      code: "DAILY_QUOTA_REACHED",
+      message:
+        "Global vote limit reached for today! Cloudflare's free daily quota resets at 00:00 UTC. Your vote has been saved locally in your browser.",
+    },
+    503,
+    env
+  );
+}
+
+function rateLimitedResponse(env) {
+  return json(
+    {
+      ok: false,
+      code: "RATE_LIMITED",
+      message:
+        "Whoa, slow down! Too many votes from your connection\u2014try again in a minute.",
+    },
+    429,
+    env,
+    { "retry-after": "60" }
+  );
+}
+
+// Structured error log (Workers Observability ingests JSON console lines).
+// Never echoed to clients: only level/route/message/stack stay server-side.
+function logError(env, kind, err) {
+  try {
+    console.error(JSON.stringify({
+      level: "error",
+      kind: kind || "internal",
+      route: (env && env.__route) || "-",
+      message: String((err && err.message) || err),
+      stack: (err && err.stack) || null,
+    }));
+  } catch (e) {
+    console.error("[burp-votes] log failure", String(e && e.message));
+  }
+}
+
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function utcDay(tsMs) {
+  return new Date(tsMs).toISOString().slice(0, 10); // YYYY-MM-DD
+}
+
+// Accepts integer id (1..total) or "YYYY-MM-DD". Returns
+// {ok:true, value:<integer>} | {ok:false, message}.
+async function resolveStripId(env, raw) {
+  const total = parseInt(env.TOTAL_STRIPS, 10) || 17699;
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= total) {
+    return { ok: true, value: raw };
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw)) {
+    const n = parseInt(raw, 10);
+    if (n >= 1 && n <= total) return { ok: true, value: n };
+  }
+  if (typeof raw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const row = await env.DB.prepare("SELECT id FROM strips WHERE strip_date = ?").bind(raw).first();
+    if (row) return { ok: true, value: row.id };
+    return { ok: false, message: "unknown strip date: " + raw };
+  }
+  return { ok: false, message: "strip_id must be an integer 1.." + total + " or a YYYY-MM-DD date" };
+}
+
+function expectedScore(ra, rb) {
+  return 1 / (1 + Math.pow(10, (rb - ra) / 400));
+}
+
+// Probabilistic prune of expired dedup rows: 1% of requests, <=200 rows.
+// DELETE ... LIMIT is not standard SQLite, so bound via rowid subquery.
+function maybePruneDedup(env, nowSec) {
+  if (Math.random() >= PRUNE_PROBABILITY) return null;
+  return env.DB.prepare("DELETE FROM vote_dedup WHERE rowid IN (SELECT rowid FROM vote_dedup WHERE expires_at < ? LIMIT ?)")
+    .bind(nowSec, PRUNE_LIMIT)
+    .run();
+}
+
+async function enforceRateLimit(env, request) {
+  if (!env.VOTE_LIMITER || typeof env.VOTE_LIMITER.limit !== "function") return null;
+  try {
+    const { success } = await env.VOTE_LIMITER.limit({ key: request.headers.get("cf-connecting-ip") || "global" });
+    if (!success) return rateLimitedResponse(env);
+  } catch (e) {
+    // binding unavailable (e.g. local dev) - dedup table still guards abuse
+  }
+  return null;
+}
+
+async function readJson(request) {
+  try {
+    const body = await request.json();
+    return body && typeof body === "object" && !Array.isArray(body) ? body : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// Voter identity for dedup: the page's anon id when present (so two people
+// behind one NAT still each get a vote), raw IP otherwise. Never persisted raw.
+function voterIdentity(request, body) {
+  const a = body && typeof body.anon_id === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(body.anon_id)
+    ? body.anon_id : null;
+  if (a) return "a:" + a;
+  return "i:" + (request.headers.get("cf-connecting-ip") || "unknown");
+}
+
+function clientIp(request) {
+  return request.headers.get("cf-connecting-ip") || "unknown";
+}
+
+async function voterDedupKey(env, identity, stripId) {
+  return sha256Hex(String(env.SALT || "") + "|" + identity + "|" + stripId);
+}
+
+// Anti-incognito key: same IP may not vote on the same strip more than once
+// per 24h, even after clearing localStorage or rotating anon_id. Its row
+// expires with (or before) the voter key so pruning cleans both together.
+async function ipDedupKey(env, ip, stripId) {
+  return sha256Hex(String(env.SALT || "") + "|i:" + ip + "|" + stripId);
+}
+
+// Claim the voter key AND the 24h IP key in one D1 batch (plus, for duels,
+// the short-lived duel-token jti nonce). Returns
+// {state:"ok", keys} | {state:"duplicate", which} | {state:"quota"}.
+// On "ok", `keys` lists the dedup rows THIS request inserted, so a later
+// write failure can release them (see releaseDedupKeys).
+async function claimDedup(env, voterKey, ipKey, nowSec, voterExp, tokenKey) {
+  const ipExp = Math.min(nowSec + IP_DEDUP_TTL_SECONDS, voterExp);
+  const keys = [voterKey, ipKey];
+  const stmts = [
+    env.DB.prepare("INSERT OR IGNORE INTO vote_dedup (dedup_key, expires_at) VALUES (?, ?)")
+      .bind(voterKey, voterExp),
+    env.DB.prepare("INSERT OR IGNORE INTO vote_dedup (dedup_key, expires_at) VALUES (?, ?)")
+      .bind(ipKey, ipExp),
+  ];
+  if (tokenKey) {
+    stmts.push(
+      env.DB.prepare("INSERT OR IGNORE INTO vote_dedup (dedup_key, expires_at) VALUES (?, ?)")
+        .bind(tokenKey, nowSec + DUEL_TOKEN_TTL_SECONDS)
+    );
+    keys.push(tokenKey);
+  }
+  try {
+    const results = await env.DB.batch(stmts);
+    const changes = (r) => (r && r.meta && typeof r.meta.changes === "number" ? r.meta.changes : 1);
+    if (changes(results[0]) === 0) return { state: "duplicate", which: "voter" };
+    if (changes(results[1]) === 0) return { state: "duplicate", which: "ip" };
+    if (tokenKey && changes(results[2]) === 0) return { state: "duplicate", which: "token" };
+    return { state: "ok", keys };
+  } catch (err) {
+    if (isQuotaError(err)) return { state: "quota", err };
+    throw err;
+  }
+}
+
+// Best-effort release of dedup keys a request claimed but could not spend
+// (e.g. D1's daily row-write quota ran out between the claim batch and the
+// counter update). Without this, a quota-failed vote keeps its dedup slot:
+// the client's queued retry after the 00:00 UTC reset would be answered
+// "duplicate" and silently dropped, losing the visitor's vote forever. The
+// claim batch itself is atomic, so a quota error thrown BY claimDedup leaves
+// nothing to release; this covers post-claim write failures. Best-effort by
+// design: if the release write also fails (quota still exhausted), the keys
+// simply expire on their TTL.
+async function releaseDedupKeys(env, keys) {
+  if (!keys || !keys.length) return;
+  try {
+    await env.DB.prepare(
+      "DELETE FROM vote_dedup WHERE dedup_key IN (" + keys.map(() => "?").join(",") + ")"
+    ).bind(...keys).run();
+  } catch (err) {
+    // intentionally ignored: cleanup must never mask the original error
+  }
+}
+
+function honeypotTripped(body) {
+  // Silently accept bots that fill the hidden field; never touch D1.
+  return typeof body.website === "string" && body.website.trim() !== "";
+}
+
+// ---- HMAC-signed duel tokens (Web Crypto only, no D1 reads) ----
+// /duel-pair signs "ids:<minId>:<maxId>:<expiresAt>:<jti>" with
+// HMAC-SHA256(SALT) where jti is a 16-hex-char random nonce, and returns
+// "<sig>.<exp>.<jti>". /duel re-verifies signature + expiry (and both strip
+// ids, which are inside the signed payload) before touching D1, then claims
+// the jti in the SAME batch as the vote dedup keys: a replayed token is a
+// no-op, and the short 10-minute TTL bounds the nonce table.
+
+const enc = new TextEncoder();
+
+function b64url(bytes) {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64urlDecode(str) {
+  const s = str.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = s.length % 4 ? "====".slice(s.length % 4) : "";
+  const bin = atob(s + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function timingSafeEqualBytes(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+async function hmacKey(env) {
+  return crypto.subtle.importKey(
+    "raw", enc.encode(String(env.SALT || "")),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]
+  );
+}
+
+function randomJti() {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function signDuelToken(env, idA, idB, expiresAt) {
+  const jti = randomJti();
+  const key = await hmacKey(env);
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode("ids:" + idA + ":" + idB + ":" + expiresAt + ":" + jti));
+  return b64url(new Uint8Array(sig)) + "." + expiresAt + "." + jti;
+}
+
+// Returns {ok:true, jti} when signature + expiry check out for exactly this
+// (idA, idB) pair (both ids are inside the signed payload), else false.
+async function verifyDuelToken(env, token, idA, idB, nowSec) {
+  if (typeof token !== "string" || token.length > 200) return false;
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  const [sigPart, expPart, jti] = parts;
+  if (!sigPart || !jti || !/^[A-Za-z0-9_-]{16}$/.test(jti)) return false;
+  const exp = parseInt(expPart, 10);
+  if (!Number.isFinite(exp) || String(exp) !== expPart || exp < nowSec) return false;
+  const key = await hmacKey(env);
+  const ok = await crypto.subtle.verify("HMAC", key, b64urlDecode(sigPart), enc.encode("ids:" + idA + ":" + idB + ":" + expPart + ":" + jti));
+  return ok ? { ok: true, jti } : false;
+}
+
+function stripView(row) {
+  return {
+    id: row.id,
+    date: row.strip_date,
+    haha: row.burp_haha,
+    no: row.burp_no,
+    votes: row.burp_votes,
+    elo: row.elo,
+    wins: row.wins,
+    losses: row.losses,
+  };
+}
+
+// ---------------------------------------------------------------- handlers
+
+async function handleVote(request, env) {
+  const body = await readJson(request);
+  if (!body) return badRequest("body must be a JSON object", env);
+  if (honeypotTripped(body)) return json({ ok: true, ignored: true }, 200, env);
+
+  const limited = await enforceRateLimit(env, request);
+  if (limited) return limited;
+
+  const choice = body.choice;
+  if (choice !== "haha" && choice !== "no") {
+    return badRequest('choice must be "haha" or "no"', env);
+  }
+  const resolved = await resolveStripId(env, body.strip_id !== undefined ? body.strip_id : body.date);
+  if (!resolved.ok) return badRequest(resolved.message, env);
+  const stripId = resolved.value;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const identity = voterIdentity(request, body);
+  const voterKey = await voterDedupKey(env, identity, stripId);
+  const ipKey = await ipDedupKey(env, clientIp(request), stripId);
+  const voterExp = nowSec + DEDUP_TTL_SECONDS;
+  let claimedKeys = null;
+
+  try {
+    // Claim the voter key AND the 24h IP key FIRST, on their own: a duplicate
+    // must return before any counter is touched (a batch would apply it too).
+    const claim = await claimDedup(env, voterKey, ipKey, nowSec, voterExp);
+    if (claim.state === "quota") return quotaResponse(env, claim.err);
+    if (claim.state === "duplicate") {
+      return json(
+        { ok: true, duplicate: true, message: claim.which === "ip" ? "You already voted for this strip from this connection today." : "You already voted for this strip." },
+        200, env
+      );
+    }
+    claimedKeys = claim.keys;
+
+    await env.DB.batch([
+      env.DB.prepare(
+        choice === "haha"
+          ? "UPDATE strips SET burp_haha = burp_haha + 1, burp_votes = burp_votes + 1 WHERE id = ?"
+          : "UPDATE strips SET burp_no = burp_no + 1, burp_votes = burp_votes + 1 WHERE id = ?"
+      ).bind(stripId),
+      maybePruneDedup(env, nowSec),
+    ].filter(Boolean));
+
+    const row = await env.DB.prepare(
+      "SELECT id, strip_date, burp_haha, burp_no, burp_votes FROM strips WHERE id = ?"
+    ).bind(stripId).first();
+    return json({ ok: true, strip: row ? stripView(row) : { id: stripId } }, 200, env);
+  } catch (err) {
+    if (isQuotaError(err)) {
+      // Free the dedup slot this request claimed so the client's queued
+      // retry after the quota reset is not answered "duplicate".
+      await releaseDedupKeys(env, claimedKeys);
+      return quotaResponse(env, err);
+    }
+    throw err;
+  }
+}
+
+async function handleDuel(request, env) {
+  const body = await readJson(request);
+  if (!body) return badRequest("body must be a JSON object", env);
+  if (honeypotTripped(body)) return json({ ok: true, ignored: true }, 200, env);
+
+  const limited = await enforceRateLimit(env, request);
+  if (limited) return limited;
+
+  const wRaw = body.winner_id !== undefined ? body.winner_id : body.winner_date;
+  const lRaw = body.loser_id !== undefined ? body.loser_id : body.loser_date;
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // Fast path: when both sides arrive as integer ids (the normal case — the
+  // page votes with the ids it got from /duel-pair), verify the HMAC token
+  // with ZERO D1 queries: missing, tampered or expired tokens are rejected
+  // with 400 INVALID_DUEL_TOKEN before the database is touched at all.
+  const intOk = (v) => typeof v === "number" && Number.isInteger(v) && v >= 1 &&
+    v <= (parseInt(env.TOTAL_STRIPS, 10) || 17699);
+  if (intOk(wRaw) && intOk(lRaw)) {
+    if (wRaw === lRaw) return badRequest("winner and loser must differ", env);
+    const lo = Math.min(wRaw, lRaw), hi = Math.max(wRaw, lRaw);
+    const tv = await verifyDuelToken(env, body.duel_token, lo, hi, nowSec);
+    if (!tv) return invalidDuelTokenResponse(env);
+    const wRes0 = { ok: true, value: wRaw };
+    const lRes0 = { ok: true, value: lRaw };
+    return applyDuel(env, request, body, wRes0, lRes0, nowSec, tv.jti);
+  }
+
+  // Date-string path: the ids must be resolved from the strips table first
+  // (1-2 row reads), then the same token check gates everything else.
+  const wRes = await resolveStripId(env, wRaw);
+  if (!wRes.ok) return badRequest("winner: " + wRes.message, env);
+  const lRes = await resolveStripId(env, lRaw);
+  if (!lRes.ok) return badRequest("loser: " + lRes.message, env);
+  if (wRes.value === lRes.value) return badRequest("winner and loser must differ", env);
+  const idLo0 = Math.min(wRes.value, lRes.value);
+  const idHi0 = Math.max(wRes.value, lRes.value);
+  const tv = await verifyDuelToken(env, body.duel_token, idLo0, idHi0, nowSec);
+  if (!tv) return invalidDuelTokenResponse(env);
+  return applyDuel(env, request, body, wRes, lRes, nowSec, tv.jti);
+}
+
+// All checks passed; this is the only function that writes a duel vote.
+async function applyDuel(env, request, body, wRes, lRes, nowSec, duelJti) {
+  const identity = voterIdentity(request, body);
+  const idLo = Math.min(wRes.value, lRes.value);
+  const idHi = Math.max(wRes.value, lRes.value);
+  const voterKey = await sha256Hex(String(env.SALT || "") + "|" + identity + "|duel|" + idLo + "-" + idHi);
+  const ipKey = await sha256Hex(String(env.SALT || "") + "|i:" + clientIp(request) + "|duel|" + idLo + "-" + idHi);
+  const voterExp = nowSec + DEDUP_TTL_SECONDS;
+  // One-time-use nonce for the signed matchup token (short TTL, same batch).
+  const tokenKey = duelJti ? "dt:" + duelJti : null;
+  let claimedKeys = null;
+
+  try {
+    // Read both strips (one 2-row query via IN, not ORDER BY RANDOM). Wrapped
+    // in a helper because a CAS collision below re-reads the freshest ratings.
+    const readPair = async () => {
+      const { results } = await env.DB.prepare(
+        "SELECT id, strip_date, elo, wins, losses FROM strips WHERE id IN (?, ?)"
+      ).bind(wRes.value, lRes.value).all();
+      if (results.length !== 2) return null;
+      return {
+        winner: results.find((r) => r.id === wRes.value),
+        loser: results.find((r) => r.id === lRes.value),
+      };
+    };
+    let pair = await readPair();
+    if (!pair) return badRequest("one of the strips does not exist", env);
+
+    // Claim the voter key, the 24h IP key AND the token jti FIRST, on their
+    // own: a duplicate must return before any Elo/win count is touched (a
+    // batch would apply them too).
+    const claim = await claimDedup(env, voterKey, ipKey, nowSec, voterExp, tokenKey);
+    if (claim.state === "quota") return quotaResponse(env, claim.err);
+    if (claim.state === "duplicate") {
+      return json(
+        { ok: true, duplicate: true, message: claim.which === "token" ? "This matchup token was already used." : claim.which === "ip" ? "You already voted in this matchup from this connection today." : "You already voted in this matchup." },
+        200, env
+      );
+    }
+    claimedKeys = claim.keys;
+
+    // The Elo writes are compare-and-swap on the ratings we just read:
+    // wins/losses are plain atomic +1 increments, but an absolute `elo = ?`
+    // would clobber a concurrent duel's rating between our SELECT and this
+    // batch. With `AND elo = <read value>` a stale write matches 0 rows. On a
+    // collision we re-read the freshest ratings and retry the CAS, bounded by
+    // CAS_MAX_ATTEMPTS, so a momentary clash never drops the rating update;
+    // only persistent contention surfaces a CONFLICT_ELO (the page reloads a
+    // fresh bout). The dedup claim stays spent across retries — a matchup is
+    // never double-counted for one voter.
+    const d1Changes = (r) => (r && r.meta && typeof r.meta.changes === "number" ? r.meta.changes : 1);
+    const pruneStmt = maybePruneDedup(env, nowSec);
+    for (let attempt = 1; ; attempt++) {
+      const winner = pair.winner, loser = pair.loser;
+      const ra = winner.elo, rb = loser.elo;
+      const ea = expectedScore(ra, rb);
+      const newW = Math.round(ra + ELO_K * (1 - ea));
+      const newL = Math.round(rb + ELO_K * (0 - (1 - ea)));
+      const duelStmts = [
+        env.DB.prepare("UPDATE strips SET elo = ?, wins = wins + 1 WHERE id = ? AND elo = ?").bind(newW, winner.id, ra),
+        env.DB.prepare("UPDATE strips SET elo = ?, losses = losses + 1 WHERE id = ? AND elo = ?").bind(newL, loser.id, rb),
+      ];
+      if (pruneStmt) duelStmts.push(pruneStmt);
+      const duelRes = await env.DB.batch(duelStmts);
+      if (d1Changes(duelRes[0]) !== 0 && d1Changes(duelRes[1]) !== 0) {
+        return json(
+          {
+            ok: true,
+            winner: { id: winner.id, date: winner.strip_date, elo: newW, wins: winner.wins + 1 },
+            loser: { id: loser.id, date: loser.strip_date, elo: newL, losses: loser.losses + 1 },
+          },
+          200,
+          env
+        );
+      }
+      if (attempt >= CAS_MAX_ATTEMPTS) {
+        return json(
+          { ok: false, code: "CONFLICT_ELO", message: "Another duel vote for this strip landed first — load a fresh bout." },
+          409,
+          env
+        );
+      }
+      // Collision: re-read the latest Elo rows and try the swap again.
+      pair = await readPair();
+      if (!pair) return badRequest("one of the strips does not exist", env);
+    }
+  } catch (err) {
+    if (isQuotaError(err)) {
+      // Free the dedup/token keys this bout claimed so the client's queued
+      // retry after the quota reset is not answered "duplicate".
+      await releaseDedupKeys(env, claimedKeys);
+      return quotaResponse(env, err);
+    }
+    throw err;
+  }
+}
+
+async function handleMigrate(request, env) {
+  const body = await readJson(request);
+  if (!body) return badRequest("body must be a JSON object", env);
+  if (honeypotTripped(body)) return json({ ok: true, ignored: true }, 200, env);
+
+  const limited = await enforceRateLimit(env, request);
+  if (limited) return limited;
+
+  const anonId = typeof body.anon_id === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(body.anon_id) ? body.anon_id : null;
+  if (!anonId) return badRequest("anon_id must be 8-64 chars of [A-Za-z0-9_-]", env);
+  if (!Array.isArray(body.items)) return badRequest("items must be an array", env);
+  if (body.items.length > MIGRATE_MAX_ITEMS) {
+    return badRequest("max " + MIGRATE_MAX_ITEMS + " items per request", env);
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const stmts = [];
+  const rejected = [];
+  let accepted = 0;
+
+  for (let i = 0; i < body.items.length; i++) {
+    const it = body.items[i];
+    if (!it || typeof it !== "object") { rejected.push(i); continue; }
+    let itemKey = null;
+
+    if (it.kind === "burp" && (it.choice === "haha" || it.choice === "no")) {
+      const r = await resolveStripId(env, it.date !== undefined ? it.date : it.strip_id);
+      if (!r.ok) { rejected.push(i); continue; }
+      itemKey = "burp:" + r.value + ":" + it.choice;
+    } else if (it.kind === "duel") {
+      const wr = await resolveStripId(env, it.winner !== undefined ? it.winner : it.winner_date);
+      const lr = await resolveStripId(env, it.loser !== undefined ? it.loser : it.loser_date);
+      if (!wr.ok || !lr.ok || wr.value === lr.value) { rejected.push(i); continue; }
+      itemKey = "duel:" + Math.min(wr.value, lr.value) + ":" + Math.max(wr.value, lr.value);
+    } else {
+      rejected.push(i);
+      continue;
+    }
+
+    stmts.push(
+      env.DB.prepare("INSERT OR IGNORE INTO migrated_votes (anon_id, item_key, strip_id, created_at) VALUES (?, ?, ?, ?)")
+        .bind(anonId, itemKey, null, nowSec)
+    );
+    accepted++;
+  }
+
+  // Two-phase batch: first claim the item keys (dedup), then apply only the
+  // ones this call actually claimed. Re-importing the same file = no double.
+  try {
+    const claimed = await env.DB.batch(stmts);
+    // Only apply votes for items THIS call claimed (INSERT OR IGNORE with
+    // changes===1); re-importing the same file claims nothing and applies
+    // nothing, so counts can never double.
+    const applyStmts = [];
+    for (let i = 0; i < body.items.length; i++) {
+      const it = body.items[i];
+      if (!claimed[i] || !claimed[i].meta || claimed[i].meta.changes !== 1) continue;
+      if (it.kind === "burp") {
+        const r = await resolveStripId(env, it.date !== undefined ? it.date : it.strip_id);
+        if (!r.ok) continue;
+        applyStmts.push(
+          it.choice === "haha"
+            ? env.DB.prepare("UPDATE strips SET burp_haha = burp_haha + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(r.value)
+            : env.DB.prepare("UPDATE strips SET burp_no = burp_no + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(r.value)
+        );
+      } else if (it.kind === "duel") {
+        const wr = await resolveStripId(env, it.winner !== undefined ? it.winner : it.winner_date);
+        const lr = await resolveStripId(env, it.loser !== undefined ? it.loser : it.loser_date);
+        if (!wr.ok || !lr.ok) continue;
+        applyStmts.push(
+          env.DB.prepare("UPDATE strips SET wins = wins + 1, elo = MIN(3000, elo + 8) WHERE id = ?").bind(wr.value),
+          env.DB.prepare("UPDATE strips SET losses = losses + 1, elo = MAX(100, elo - 8) WHERE id = ?").bind(lr.value)
+        );
+      }
+    }
+    let applied = 0;
+    if (applyStmts.length) {
+      const r2 = await env.DB.batch(applyStmts);
+      applied = r2.length;
+    }
+    return json({ ok: true, imported: applied, rejected: rejected.length }, 200, env);
+  } catch (err) {
+    if (isQuotaError(err)) return quotaResponse(env, err);
+    throw err;
+  }
+}
+
+async function handleDuelPair(env) {
+  const total = parseInt(env.TOTAL_STRIPS, 10) || 17699;
+  const nowSec = Math.floor(Date.now() / 1000);
+  // Pick two DISTINCT random ids in JS; 2-row IN query. No ORDER BY RANDOM().
+  let a = Math.floor(Math.random() * total) + 1;
+  let b = Math.floor(Math.random() * total) + 1;
+  let guard = 0;
+  while (b === a && guard++ < 10) b = Math.floor(Math.random() * total) + 1;
+  if (b === a) b = (a % total) + 1;
+  const { results } = await env.DB.prepare(
+    "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE id IN (?, ?)"
+  ).bind(a, b).all();
+  if (results.length !== 2) {
+    // Seeding lagged behind TOTAL_STRIPS: fall back to a sequential pair.
+    const fb = await env.DB.prepare(
+      "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE id IN (1, 2)"
+    ).all();
+    const fbLo = Math.min(1, 2), fbHi = Math.max(1, 2);
+    const fbToken = await signDuelToken(env, fbLo, fbHi, nowSec + DUEL_TOKEN_TTL_SECONDS);
+    return json({ ok: true, pair: fb.results.map(stripView), fallback: true, duel_token: fbToken, duel_token_expires_in: DUEL_TOKEN_TTL_SECONDS }, 200, env);
+  }
+  const ids = results.map((r) => r.id);
+  const lo = Math.min.apply(null, ids);
+  const hi = Math.max.apply(null, ids);
+  const duelToken = await signDuelToken(env, lo, hi, nowSec + DUEL_TOKEN_TTL_SECONDS);
+  return json(
+    { ok: true, pair: results.map(stripView), duel_token: duelToken, duel_token_expires_in: DUEL_TOKEN_TTL_SECONDS },
+    200, env
+  );
+}
+
+async function handleVotes(env, idRaw) {
+  const resolved = await resolveStripId(env, idRaw);
+  if (!resolved.ok) return badRequest(resolved.message, env);
+  try {
+    const row = await env.DB.prepare(
+      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips WHERE id = ?"
+    ).bind(resolved.value).first();
+    if (!row) return json({ ok: false, code: "NOT_FOUND", message: "no such strip" }, 404, env);
+    return json({ ok: true, strip: stripView(row) }, 200, env);
+  } catch (err) {
+    if (isQuotaError(err)) return quotaResponse(env, err);
+    throw err;
+  }
+}
+
+async function handleLeaderboard(request, env, url) {
+  const type = (url.searchParams.get("type") || "burp").toLowerCase();
+  if (type !== "burp" && type !== "elo") return badRequest('type must be "burp" or "elo"', env);
+
+  const cache = caches.default;
+  const cacheKey = new Request(url.toString(), { cf: { cacheTtl: 60 } });
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    const headers = new Headers(cached.headers);
+    for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);
+    headers.set("x-cache", "HIT");
+    return new Response(cached.body, { status: cached.status, headers });
+  }
+
+  const sql = type === "elo"
+    ? "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE wins + losses > 0 ORDER BY elo DESC, wins DESC LIMIT 50"
+    : "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE burp_votes > 0 ORDER BY burp_votes DESC LIMIT 50";
+  try {
+    const { results } = await env.DB.prepare(sql).all();
+    const body = JSON.stringify({ ok: true, type, board: results.map(stripView) });
+    const headers = new Headers(JSON_HEADERS);
+    for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);
+    headers.set("cache-control", "public, max-age=60");
+    headers.set("x-cache", "MISS");
+    const res = new Response(body, { status: 200, headers });
+    // Store a copy without the per-request CORS bits for the shared cache.
+    const storeHeaders = new Headers(JSON_HEADERS);
+    storeHeaders.set("cache-control", "public, max-age=60");
+    if (request.ctx) request.ctx.waitUntil(cache.put(cacheKey, new Response(body, { status: 200, headers: storeHeaders })));
+    return res;
+  } catch (err) {
+    if (isQuotaError(err)) return quotaResponse(env, err);
+    throw err;
+  }
+}
+
+// GET /month/:YYYY-MM -> every strip of that month with tallies (edge-cached).
+// One query, <=31 rows; month pages use this to show shared counts on load.
+async function handleMonth(request, env, ym) {
+  if (!/^\d{4}-\d{2}$/.test(ym)) return badRequest("month must be YYYY-MM", env);
+  const cache = caches.default;
+  const cacheKey = new Request("https://burp-votes.invalid/month/" + ym, { cf: { cacheTtl: 60 } });
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    const headers = new Headers(cached.headers);
+    for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);
+    headers.set("x-cache", "HIT");
+    return new Response(cached.body, { status: cached.status, headers });
+  }
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT id, strip_date, burp_haha, burp_no, burp_votes FROM strips WHERE strip_date LIKE ? ORDER BY strip_date"
+    ).bind(ym + "-%").all();
+    const body = JSON.stringify({
+      ok: true, month: ym,
+      strips: results.map((r) => ({ id: r.id, date: r.strip_date, haha: r.burp_haha, no: r.burp_no, votes: r.burp_votes })),
+    });
+    const headers = new Headers(JSON_HEADERS);
+    for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);
+    headers.set("cache-control", "public, max-age=60");
+    headers.set("x-cache", "MISS");
+    const res = new Response(body, { status: 200, headers });
+    const storeHeaders = new Headers(JSON_HEADERS);
+    storeHeaders.set("cache-control", "public, max-age=60");
+    if (request.ctx) request.ctx.waitUntil(cache.put(cacheKey, new Response(body, { status: 200, headers: storeHeaders })));
+    return res;
+  } catch (err) {
+    if (isQuotaError(err)) return quotaResponse(env, err);
+    throw err;
+  }
+}
+
+// POST /voted {anon_id, ids:[...]} -> {voted:[...]} of the ids this voter already
+// voted for (permanent per-strip dedup). Read-only; never reveals dedup keys.
+async function handleVoted(request, env) {
+  const body = await readJson(request);
+  if (!body) return badRequest("body must be a JSON object", env);
+  if (honeypotTripped(body)) return json({ ok: true, voted: [] }, 200, env);
+  const anon = typeof body.anon_id === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(body.anon_id) ? body.anon_id : null;
+  if (!anon) return badRequest("anon_id must be 8-64 chars of [A-Za-z0-9_-]", env);
+  if (!Array.isArray(body.ids) || body.ids.length === 0 || body.ids.length > 40) {
+    return badRequest("ids must be a non-empty array of up to 40 entries", env);
+  }
+  const wanted = body.ids.filter((x) => (typeof x === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x)) || (typeof x === "number" && Number.isInteger(x)));
+  if (!wanted.length) return badRequest("ids must be dates or integer ids", env);
+  try {
+    // resolve ids in one query (dates -> integer ids)
+    const dateIds = wanted.filter((x) => typeof x === "string");
+    const idMap = {};
+    if (dateIds.length) {
+      const { results } = await env.DB.prepare(
+        "SELECT id, strip_date FROM strips WHERE strip_date IN (" + dateIds.map(() => "?").join(",") + ")"
+      ).bind(...dateIds).all();
+      for (const r of results) idMap[r.strip_date] = r.id;
+    }
+    const keys = [];
+    const keyToDate = [];
+    for (const x of wanted) {
+      const sid = typeof x === "string" ? idMap[x] : x;
+      if (!sid) continue;
+      keys.push(await sha256Hex(String(env.SALT || "") + "|a:" + anon + "|" + sid));
+      keyToDate.push(x);
+    }
+    if (!keys.length) return json({ ok: true, voted: [] }, 200, env);
+    const { results } = await env.DB.prepare(
+      "SELECT dedup_key FROM vote_dedup WHERE dedup_key IN (" + keys.map(() => "?").join(",") + ")"
+    ).bind(...keys).all();
+    const hit = new Set(results.map((r) => r.dedup_key));
+    const voted = keyToDate.filter((d, i) => hit.has(keys[i]));
+    return json({ ok: true, voted }, 200, env);
+  } catch (err) {
+    if (isQuotaError(err)) return quotaResponse(env, err);
+    throw err;
+  }
+}
+
+// GET /health — lightweight post-deploy verification (no secrets, no writes).
+// Pings D1 with SELECT 1 and reports the connection state. quotaRemaining is
+// always null on purpose: D1 does not expose the remaining daily quota through
+// SQL, and Workers CPU/memory limits are not queryable from a request either;
+// clients still learn about the cap via the 503 DAILY_QUOTA_REACHED path when
+// a write actually hits it. Returns 200 when the DB answers, 503 otherwise.
+async function handleHealth(env) {
+  let db = "disconnected";
+  try {
+    const row = await env.DB.prepare("SELECT 1 AS ok").first();
+    if (row && Number(row.ok) === 1) db = "connected";
+    else db = "error";
+  } catch (e) {
+    db = "error"; // the ping was attempted and failed — not merely "unconfigured"
+    logError(env, "health", e);
+  }
+  const ok = db === "connected";
+  return json(
+    {
+      ok,
+      service: "burp-votes",
+      db,
+      quotaRemaining: null,
+      total_strips: parseInt(env.TOTAL_STRIPS, 10) || null,
+      time: new Date().toISOString(),
+    },
+    ok ? 200 : 503,
+    env
+  );
+}
+
+// ---------------------------------------------------------------- router
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+
+    // Per-request CORS origin resolution + route tag for structured logs.
+    // A prototype-chained copy keeps the DB/ratelimit bindings reachable
+    // while carrying request-scoped values that never leak across requests.
+    const reqEnv = Object.create(env);
+    reqEnv.__corsOrigin = resolveCorsOrigin(request.headers.get("origin"), env);
+    reqEnv.__route = path;
+    env = reqEnv;
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeaders(env) });
+    }
+
+    request.ctx = ctx;
+
+    try {
+      if (path === "/health" && request.method === "GET") {
+        return await handleHealth(env);
+      }
+      if (path === "/duel-pair" && request.method === "GET") {
+        return await handleDuelPair(env);
+      }
+      if (path === "/leaderboard" && request.method === "GET") {
+        return await handleLeaderboard(request, env, url);
+      }
+      if (path.startsWith("/votes/") && request.method === "GET") {
+        return await handleVotes(env, decodeURIComponent(path.slice("/votes/".length)));
+      }
+      if (path.startsWith("/month/") && request.method === "GET") {
+        return await handleMonth(request, env, decodeURIComponent(path.slice("/month/".length)));
+      }
+      if (path === "/voted" && request.method === "POST") {
+        return await handleVoted(request, env);
+      }
+      if (path === "/vote" && request.method === "POST") {
+        return await handleVote(request, env);
+      }
+      if (path === "/duel" && request.method === "POST") {
+        return await handleDuel(request, env);
+      }
+      if (path === "/migrate" && request.method === "POST") {
+        return await handleMigrate(request, env);
+      }
+      return json({ ok: false, code: "NOT_FOUND", message: "no such route" }, 404, env);
+    } catch (err) {
+      if (isQuotaError(err)) return quotaResponse(env, err);
+      logError(env, "internal", err);
+      // Clean JSON to the client; the stack stays in the Observability log.
+      return json({ ok: false, code: "INTERNAL", message: "something burst a gasket; try again shortly" }, 500, env);
+    }
+  },
+};
+
+// Named exports for the unit tests in scripts/test_burp_logic.js (the Workers
+// runtime ignores them; the default export is the entrypoint).
+export { resolveCorsOrigin, signDuelToken, verifyDuelToken, sha256Hex, isQuotaError, handleHealth, applyDuel };

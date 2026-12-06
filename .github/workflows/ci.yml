@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Voting client + worker hardening unit tests (pure node, no deps).
+      - name: Run burp logic tests
+        run: node scripts/test_burp_logic.js
+
+      # Generators and helper scripts must stay syntactically valid.
+      - name: Compile Python sources
+        run: python -m py_compile recreate_garfield_archive.py build_burp_page.py scripts/*.py scripts/legacy/*.py
+
+      # The two _headers copies are documented as byte-identical mirrors;
+      # Pages only reads the one at the deploy output root, so they must not drift.
+      - name: Enforce _headers mirror parity
+        run: diff -u _headers archive/_headers
+
+      # Generated pages must be committed fresh: regenerating burp.html must be a no-op.
+      - name: Generated burp.html is up to date
+        run: |
+          python build_burp_page.py
+          git diff --exit-code archive/burp.html

@@ -1,0 +1,28 @@
+# --- GitHub repository exclusions ---
+# Original source strips (licensing: Garfield comics are copyrighted; never commit)
+archive/_raw/
+
+# Generated QA/review artifacts (local only)
+qa_archive/
+
+# Heavy local tooling / models
+ai_panel/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local scratch
+*.log
+.sandbox/
+.unsloth_sandbox_remap.json
+worker/.wrangler/
+
+# Secrets / credentials — never commit (wrangler OAuth artifacts, env files)
+.dev.vars
+oauth_url.txt
+*.secret*
+.env*
+*.env
