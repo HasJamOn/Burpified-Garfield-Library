@@ -109,6 +109,10 @@ node scripts/test_burp_logic.js  # unit tests: queue, flush, honeypot, duel
                                  # page + deploy-config wiring
 ```
 
+## License
+
+The project's original source code, build scripts, site templates, and Cloudflare Worker code are licensed under the **Open Works NAP License** (see [LICENSE](LICENSE)). Garfield and all related characters, names, and underlying comic strip artwork remain &copy; Jim Davis / Paws, Inc. &mdash; see the [Copyright & Takedown page](archive/copyright.html) for rights and removal info.
+
 ## Rights &amp; contact
 
 Questions, takedown requests, or rights inquiries:

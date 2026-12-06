@@ -766,6 +766,8 @@ def build_copyright_page(output_dir: Path) -> None:
   </div>
   <h2>Fair use note</h2>
   <p>This project is intended as commentary/parody. If you reuse these altered strips, credit the original creators and this project, keep use non-commercial, and consider seeking your own legal advice.</p>
+  <h2>License for this site's code</h2>
+  <p>The original source code, build scripts, site templates, and Cloudflare Worker code for this project are licensed under the <strong>Open Works NAP License</strong> (see the <code>LICENSE</code> file in the repository root). Garfield and all related characters, names, and underlying comic strip artwork remain &copy; Jim Davis / Paws, Inc.</p>
   </main>
   {site_footer('')}
 </body>
