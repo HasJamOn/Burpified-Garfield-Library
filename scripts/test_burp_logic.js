@@ -274,7 +274,11 @@ function pendingOf(sb) {
     t("burp.html re-rolls on CONFLICT_ELO", /CONFLICT_ELO/.test(burp));
     const month = fs.readFileSync(path.join(ROOT, "archive", "1978", "1978-06.html"), "utf8");
     t("month page uses ../../assets path", /src="\.\.\/\.\.\/assets\/js\/voting-client\.js"/.test(month));
-    t("month page boot waits for deferred BurpSync", /window\.addEventListener\("load",\s*sharedSync/.test(month));
+    // The bespoke month voting script is gone: pages carry only the canonical
+    // widget markup and let assets/js/voting-client.js bind + drive everything.
+    t("month widgets use the canonical markup contract",
+      /<div class="burp" data-id="\d{4}-\d{2}-\d{2}">[\s\S]{0,400}?class="burp-tally"/.test(month)
+      && !/sharedSync|BURP_MONTH_SCRIPT/.test(month));
     t("month page keeps honeypot markup", /burp-hp|name="website"/.test(month));
     // Month-page CLS hardening: lazy loading + descriptive alt + reserved box.
     t("month img: lazy + descriptive Burpified alt", /<img src="strips\/[^"]+" alt="Garfield strip \d{4}-\d{2}-\d{2} \(Burpified\)" loading="lazy"/.test(month));
@@ -697,6 +701,10 @@ function pendingOf(sb) {
     t("client gets /duel-pair", /API \+ "\/duel-pair"/.test(clientSrc));
     t("client gets /month/{ym}", /API \+ "\/month\/"/.test(clientSrc));
     t("client gets /leaderboard", /API \+ "\/leaderboard/.test(clientSrc));
+    // Shared widget core: one implementation drives every "Does it burp?"
+    // surface (month pages bind at boot; burp.html drives the same flow).
+    t("client ships the shared widget core", /bindBurpWidgets/.test(clientSrc) && /paintBurp/.test(clientSrc) && /voteBurp/.test(clientSrc));
+    t("canonical tally wording names both options", /"Haha " \+ h \+ " \\u00B7 No "/.test(clientSrc));
     // Error-handling parity: worker emits 409/429/503 + coded errors; the
     // client tolerates all of them without breaking the queue.
     t("worker emits 409/429/503", /\b409\b/.test(wk) && /\b429\b/.test(wk) && /\b503\b/.test(wk));

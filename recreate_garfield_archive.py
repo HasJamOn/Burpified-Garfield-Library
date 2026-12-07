@@ -672,59 +672,13 @@ def site_footer(home_rel: str) -> str:
 
 # Shared per-strip "Does it Burp?" voting script (plain string: single braces OK).
 # Uses localStorage key "doesItBurp.v1" so month pages and burp.html share votes.
-BURP_MONTH_SCRIPT = """<script>
-(function(){
-var KEY="doesItBurp.v1",VKEY="doesItBurp.voted.v1",PKEY=KEY+".pending";
-function read(k){try{return JSON.parse(localStorage.getItem(k))||{};}catch(e){return{};}}
-var store=read(KEY),voted=read(VKEY),pending=read(PKEY),server={},serverVoted={};
-function save(){try{localStorage.setItem(KEY,JSON.stringify(store));localStorage.setItem(VKEY,JSON.stringify(voted));localStorage.setItem(PKEY,JSON.stringify(pending));}catch(e){}}
-function counts(id){var l=store[id]||[0,0],s=server[id]||null;
-  if(pending[id]&&serverVoted[id])delete pending[id];
-  if(!pending[id]&&s)return s;
-  if((l[0]+l[1])>0)return l;
-  return s||l;}
-function mine(id){return voted[id]||serverVoted[id];}
-function tally(el){var id=el.getAttribute("data-id"),c=counts(id),m=mine(id);
-  var sp=el.querySelector(".burp-tally");
-  sp.textContent=(c[0]+c[1])?(c[0]+" Hahaha · "+c[1]+" No"+(m?" · you voted":"")):"unrated — cast the first vote!";
-  var ha=el.querySelector(".ha"),no=el.querySelector(".no");
-  if(m){ha.disabled=no.disabled=true;ha.style.opacity=no.style.opacity="0.55";
-    ha.title=no.title="You already voted for this strip - one vote per strip.";
-    var pick=voted[id]==="haha"?ha:voted[id]==="no"?no:null;
-    if(pick)pick.style.boxShadow="inset 0 0 0 2px rgba(255,255,255,.85)";}}
-function vote(el,choice){var id=el.getAttribute("data-id");
-  if(mine(id))return;
-  voted[id]=choice;var r=store[id]||[0,0];
-  store[id]=choice==="haha"?[r[0]+1,r[1]]:[r[0],r[1]+1];
-  pending[id]=1;save();tally(el);
-  toast("✓ Counted: "+(choice==="haha"?"Hahaha":"No.")+" for "+id+". Saved in this browser, syncing to the shared tally…");}
-function toast(msg){var t=document.getElementById("burp-toast");
-  if(!t){t=document.createElement("div");t.id="burp-toast";t.setAttribute("role","status");
-    t.style.cssText="position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#1565c0;color:#fff;padding:.55rem 1.1rem;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,.45);z-index:99;max-width:92vw;font:italic 15px Georgia,serif;";
-    document.body.appendChild(t);}
-  t.textContent=msg;t.style.opacity="1";clearTimeout(t._h);
-  t._h=setTimeout(function(){t.style.opacity="0";},5000);}
-document.querySelectorAll(".burp").forEach(function(el){tally(el);
-  el.querySelector(".ha").onclick=function(){vote(el,"haha");};
-  el.querySelector(".no").onclick=function(){vote(el,"no");};});
-// Shared backend sync: server tallies + which strips this browser already voted on.
-// voting-client.js loads with defer — it runs AFTER this inline script, so
-// wait for it (deferred scripts always run before the window load event).
-function sharedSync(){if(!window.BurpSync)return;
-  var m=location.pathname.match(/(\d{4})-(\d{2})\.html$/);
-  var ids=[];document.querySelectorAll(".burp").forEach(function(el){ids.push(el.getAttribute("data-id"));});
-  var jobs=[];
-  if(m&&BurpSync.month)jobs.push(BurpSync.month(m[1]+"-"+m[2]).then(function(d){
-    if(d&&d.ok&&d.strips){server={};d.strips.forEach(function(s){server[s.date]=[s.haha,s.no];});
-      document.querySelectorAll(".burp").forEach(tally);}}).catch(function(){}));
-  if(BurpSync.voted&&ids.length)jobs.push(BurpSync.voted(ids).then(function(r){
-    var d=r&&r.data;if(d&&d.ok&&d.voted){d.voted.forEach(function(dt){serverVoted[dt]="server";});
-      document.querySelectorAll(".burp").forEach(tally);}}).catch(function(){}));
-  return Promise.all(jobs);}
-if(window.BurpSync&&BurpSync.month){sharedSync();}else{window.addEventListener("load",sharedSync,{once:true});}
-})();
-</script>
-"""
+# The month pages no longer carry a bespoke voting script: the shared
+# "Does it burp?" widget lives in assets/js/voting-client.js (markup contract
+# .burp[data-id] > .burp-q + .ha + .no + .burp-tally), which binds every
+# widget at boot, paints local state, repaints from shared counts, and runs
+# the server-first vote flow. Kept as an empty constant so the template
+# reference stays valid.
+BURP_MONTH_SCRIPT = ""
 
 
 def build_copyright_page(output_dir: Path) -> None:
@@ -1036,9 +990,9 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
                 f'<img src="{html.escape(rel_img)}" alt="Garfield strip {y}-{m:02d}-{d:02d} (Burpified)"'
                 f' loading="lazy"{size_attrs}>'
                 f'<div class="burp" data-id="{html.escape(Path(rel_img).stem)}">'
-                f'<em>Does it Burp?</em> '
-                f'<button class="ha" type="button">Hahaha</button> '
-                f'<button class="no" type="button">No.</button> '
+                f'<em class="burp-q">Does it burp?</em> '
+                f'<button class="ha" type="button" title="Haha - yes, it burps">Haha</button> '
+                f'<button class="no" type="button" title="No - it does not burp">No</button> '
                 f'<span class="burp-tally"></span></div></div>'
             )
         strips_html = "\n".join(strip_lines)
@@ -1065,10 +1019,8 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
        aspect-ratio box for lazy-loaded strips, so nothing shifts as images
        arrive; max-width keeps them responsive on narrow screens. */
     .strip img {{ max-width: 100%; height: auto; display: block; }}
-    .burp {{ margin-top: 0.5rem; font-size: 0.95rem; }}
-    .burp .ha {{ background: #1a7f37; color: #fff; border: none; border-radius: 5px; padding: 0.3rem 0.8rem; cursor: pointer; }}
-    .burp .no {{ background: #b00; color: #fff; border: none; border-radius: 5px; padding: 0.3rem 0.8rem; cursor: pointer; }}
-    .burp-tally {{ color: #555; margin-left: 0.4rem; }}
+    /* .burp widget styling is injected by assets/js/voting-client.js so
+       every page shares one identical look. */
   </style>
 </head>
 <body>

@@ -403,27 +403,196 @@
   }
 
   // Re-render the month page's tallies from server truth after a sync pass
-  // drains the queue. Mirrors the page's inline tally format exactly; the
-  // "you voted" suffix is preserved from this browser's voted map so the
-  // visitor keeps their confirmed state. Bypasses the cache on purpose.
+  // drains the queue. Uses the shared widget painter so every surface shows
+  // the identical wording; the "you voted" suffix is preserved from this
+  // browser's voted map so the visitor keeps their confirmed state.
+  // Bypasses the cache on purpose.
   function refreshServerTallies() {
     var ym = currentYM();
     if (!ym || !document.querySelector(".burp-tally")) return;
     monthFetch(ym).then(function (d) {
       if (!d || !d.ok || !d.strips) return;
       monthCache[ym] = { at: Date.now(), promise: Promise.resolve(d) };
-      var votedMap = readJSON("doesItBurp.voted.v1", {}) || {};
+      var vm = votedMap();
       d.strips.forEach(function (s) {
         var el = document.querySelector('.burp[data-id="' + s.date + '"]');
-        if (!el || !el.querySelector) return;
-        var sp = el.querySelector(".burp-tally");
-        if (!sp) return;
-        var haha = s.haha || 0, no = s.no || 0;
-        sp.textContent = (haha + no)
-          ? (haha + " Hahaha \u00B7 " + no + " No" + (votedMap[s.date] ? " \u00B7 you voted" : ""))
-          : "unrated \u2014 cast the first vote!";
+        if (!el) return;
+        paintBurp(el, s.haha || 0, s.no || 0, myChoiceOf(vm[s.date]));
       });
     }).catch(function () {});
+  }
+
+  // ------------------------------------------------- shared "Does it burp?" widget
+  // One canonical implementation for every page that shows the widget (month
+  // archives and the burp.html bout cards): identical markup contract
+  // (.burp[data-id] > .burp-q + .ha + .no + .burp-tally), identical styling
+  // (injected below, so generators carry no per-page CSS for it), identical
+  // state handling and a server-first vote flow. A click updates the tally
+  // from the server's answer immediately, and pages refresh their boards on
+  // the "burp:voted" event.
+  var KEY_VOTED = "doesItBurp.voted.v1";
+
+  var WIDGET_CSS = [
+    ".burp{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem;margin-top:.55rem;font-size:.95rem;}",
+    ".burp>.burp-q{font-style:italic;}",
+    ".burp .ha,.burp .no{border:none;border-radius:5px;padding:.3rem .8rem;cursor:pointer;color:#fff;font:inherit;}",
+    ".burp .ha{background:#1a7f37;}",
+    ".burp .no{background:#b00;}",
+    ".burp .ha:disabled,.burp .no:disabled{opacity:.55;cursor:default;}",
+    ".burp .burp-tally{color:inherit;opacity:.85;}",
+  ].join("");
+
+  function injectWidgetCss() {
+    if (!document.getElementById || document.getElementById("burp-widget-css")) return;
+    var host = document.head || document.documentElement;
+    if (!host || !host.appendChild || !document.createElement) return; // non-browser embed (tests)
+    var st = document.createElement("style");
+    st.id = "burp-widget-css";
+    st.textContent = WIDGET_CSS;
+    host.appendChild(st);
+  }
+
+  function votedMap() { return readJSON(KEY_VOTED, {}) || {}; }
+
+  // The voted map stores "haha"/"no" for this browser's own pick and
+  // "server" when the Worker already holds a vote we didn't record.
+  function myChoiceOf(v) { return v === "haha" || v === "no" ? v : null; }
+
+  // Canonical wording: labelled counts. A bare "X \u2717 Y" pair was too
+  // ambiguous (readable as multiplication or as a score against the strip),
+  // so every surface names the two rating options explicitly.
+  function tallyText(haha, no, myChoice) {
+    var h = haha || 0, n = no || 0;
+    if (!h && !n) return "no votes yet - cast the first vote!";
+    var s = "Haha " + h + " \u00B7 No " + n;
+    if (myChoice === "haha") s += " \u00B7 you voted Haha";
+    else if (myChoice === "no") s += " \u00B7 you voted No";
+    return s;
+  }
+
+  // Paint one widget element: tally text + locked/highlighted buttons.
+  // `note` locks the buttons with an explanation when the server holds a
+  // vote this browser never recorded (choice unknown to us).
+  function paintBurp(el, haha, no, myChoice, note) {
+    if (!el || !el.querySelector) return;
+    var sp = el.querySelector(".burp-tally");
+    if (sp) sp.textContent = tallyText(haha, no, myChoice);
+    var ha = el.querySelector(".ha"), nb = el.querySelector(".no");
+    var locked = !!myChoice || !!note;
+    [ha, nb].forEach(function (b) {
+      if (!b) return;
+      b.disabled = locked;
+      b.style.opacity = locked ? "0.55" : "";
+      b.title = note || (locked ? "You already voted for this strip - one vote per strip." : "");
+      var picked = myChoice === "haha" ? b === ha : myChoice === "no" ? b === nb : false;
+      b.style.boxShadow = picked ? "inset 0 0 0 2px rgba(255,255,255,.85)" : "";
+    });
+  }
+
+  function emit(name, detail) {
+    try { window.dispatchEvent(new CustomEvent(name, { detail: detail })); } catch (e) {}
+  }
+
+  // Server-first vote for one strip. Resolves with
+  // {ok, duplicate, haha, no, choice} using the Worker's own counts.
+  // On transport/rate-limit/quota failure it degrades to the local-first
+  // queue (optimistic counts in localStorage, watcher queues the delta) so
+  // a vote is never lost, and rejects with {queued:true, haha, no, choice}.
+  function voteBurp(date, choice) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) return Promise.resolve({ ok: false });
+    var vm = votedMap();
+    if (vm[date]) return Promise.resolve({ ok: false, duplicate: true, silent: true });
+    return post("/vote", { strip_id: date, choice: choice }).then(function (r) {
+      var d = (r && r.data) || {};
+      if (r.status === 200 && d.ok && !d.duplicate) {
+        vm[date] = choice; writeJSON(KEY_VOTED, vm);
+        var st = d.strip || {};
+        var res = { ok: true, haha: st.burp_haha || 0, no: st.burp_no || 0, choice: choice };
+        emit("burp:voted", res);
+        return res;
+      }
+      if (r.status === 200 && d.ok && d.duplicate) {
+        vm[date] = "server"; writeJSON(KEY_VOTED, vm);
+        // The page showed nothing yet (server-first), so pull the Worker's
+        // real counts back onto the widget instead of guessing.
+        return fetch(API + "/votes/" + encodeURIComponent(date), { headers: { accept: "application/json" } })
+          .then(function (res) { return res.json().catch(function () { return {}; }); })
+          .then(function (vd) {
+            var s = (vd && vd.strip) || {};
+            var res = { ok: true, duplicate: true, haha: s.burp_haha || 0, no: s.burp_no || 0, choice: null };
+            emit("burp:voted", res);
+            return res;
+          })
+          .catch(function () {
+            var res = { ok: true, duplicate: true, haha: null, no: null, choice: null };
+            emit("burp:voted", res);
+            return res;
+          });
+      }
+      throw { status: r.status, data: d };
+    }).catch(function (err) {
+      if (err && err.data && err.data.code) {
+        // Coded server refusal: never silent, and don't lose the vote.
+        if (err.data.code === "RATE_LIMITED") {
+          showBanner("\u23f3 <b>Slow down!</b> Too many votes from your connection &mdash; try again in a minute. Your vote is saved in this browser and will sync automatically.");
+        } else if (err.data.code === "DAILY_QUOTA_REACHED") {
+          showBanner("\ud83d\udedf <b>Global vote limit reached for today.</b> The shared tally resets at 00:00 UTC (" + nextUtcMidnightLocal() + " your time). Your vote is saved in this browser and will sync automatically once the quota resets.");
+        }
+      } else if (err && err.status === undefined) {
+        showBanner("\ud83d\udce1 <b>Can't reach the voting service right now.</b> Your vote is saved in this browser and will sync automatically once the connection is back.");
+      }
+      var st = readJSON(KEY_DOESITBURP, {}) || {};
+      var cur = st[date] || [0, 0];
+      st[date] = choice === "haha" ? [cur[0] + 1, cur[1]] : [cur[0], cur[1] + 1];
+      writeJSON(KEY_DOESITBURP, st); // watcher queues the delta for retry
+      var vm2 = votedMap(); vm2[date] = choice; writeJSON(KEY_VOTED, vm2);
+      emit("burp:queued", { date: date, choice: choice });
+      return Promise.reject({ queued: true, haha: st[date][0], no: st[date][1], choice: choice });
+    });
+  }
+
+  // Bind every .burp[data-id] widget on the page: paint local state first,
+  // wire the two buttons to the server-first flow, and (month pages) repaint
+  // from shared counts as soon as they land.
+  function bindBurpWidgets() {
+    injectWidgetCss();
+    if (!document.querySelectorAll) return;
+    var els = document.querySelectorAll(".burp[data-id]");
+    var vm = votedMap(), store = readJSON(KEY_DOESITBURP, {});
+    Array.prototype.forEach.call(els, function (el) {
+      var date = el.getAttribute("data-id");
+      var c = store[date] || [0, 0];
+      paintBurp(el, c[0], c[1], myChoiceOf(vm[date]), vm[date] === "server" ? "You already voted for this strip." : null);
+      var ha = el.querySelector(".ha"), nb = el.querySelector(".no");
+      if (ha) ha.onclick = function () { widgetClick(el, "haha"); };
+      if (nb) nb.onclick = function () { widgetClick(el, "no"); };
+    });
+    var ym = currentYM();
+    if (ym) monthCached(ym).then(function (d) {
+      if (!d || !d.ok || !d.strips) return;
+      monthCache[ym] = { at: Date.now(), promise: Promise.resolve(d) };
+      var vmx = votedMap();
+      d.strips.forEach(function (s) {
+        var el = document.querySelector('.burp[data-id="' + s.date + '"]');
+        if (!el) return;
+        paintBurp(el, s.haha || 0, s.no || 0, myChoiceOf(vmx[s.date]), vmx[s.date] === "server" ? "You already voted for this strip." : null);
+      });
+    }).catch(function () {});
+  }
+
+  function widgetClick(el, choice) {
+    var date = el.getAttribute("data-id");
+    if (votedMap()[date]) return;
+    var ha = el.querySelector(".ha"), nb = el.querySelector(".no");
+    if (ha) ha.disabled = true;
+    if (nb) nb.disabled = true; // in-flight guard against double clicks
+    voteBurp(date, choice).then(function (res) {
+      paintBurp(el, res.haha, res.no, res.choice || myChoiceOf(votedMap()[date]),
+        res.duplicate ? "This strip already has your vote." : null);
+      if (res.duplicate) showBanner("\u2139\ufe0f You already voted for this strip - one vote per strip.");
+    }).catch(function (res) {
+      paintBurp(el, res.haha, res.no, res.choice);
+    });
   }
 
   // ------------------------------------------------- boot
@@ -432,6 +601,7 @@
     snapshot();
     migrateOnce();
     warmMonthCache();
+    bindBurpWidgets();
     if (pending().length) flush();
     // Arm the retry sweep unconditionally: the queue is usually empty at boot
     // and fills with the visitor's first vote minutes later.
@@ -471,6 +641,19 @@
     // These bypass the local-first queue: the server is the source of truth.
     vote: function (date, choice) {
       return post("/vote", { strip_id: date, choice: choice });
+    },
+    // Shared widget API (month pages bind automatically at boot; burp.html
+    // drives the same flow for its dynamic bout cards).
+    bindBurpWidgets: bindBurpWidgets,
+    paintBurp: paintBurp,
+    voteBurp: voteBurp,
+    tallyText: tallyText,
+    myChoiceOf: myChoiceOf,
+    votedMap: votedMap,
+    // Single-strip counts (used to repaint after a duplicate-vote answer).
+    votes: function (date) {
+      return fetch(API + "/votes/" + encodeURIComponent(date), { headers: { accept: "application/json" } })
+        .then(function (res) { return res.json().catch(function () { return {}; }); });
     },
     // duel(winner, loser, duelToken): pass the strip objects from /duel-pair
     // ({id, date}) plus the signed duel_token; the server verifies the token

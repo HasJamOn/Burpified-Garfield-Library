@@ -57,13 +57,8 @@
     }
     .vote:hover { filter: brightness(1.08); }
     .vote:disabled { opacity: 0.55; cursor: default; filter: none; }
-    .burprow { display: flex; align-items: center; justify-content: center; gap: 0.5rem; margin-top: 0.6rem; font-size: 0.92rem; }
-    .burprow button {
-      padding: 0.3rem 0.8rem; font: 0.92rem Georgia, serif; border: 1px solid var(--line);
-      background: var(--kbd); color: var(--fg); border-radius: 7px; cursor: pointer;
-    }
-    .burprow button:disabled { opacity: 0.5; cursor: default; }
-    .burprow .tally { color: var(--mut); }
+    /* The "Does it burp?" widget styling is injected by voting-client.js so
+       bout cards and month archives share one identical look. */
     .controls { text-align: center; margin: 1.2rem 0; color: var(--mut); }
     .controls button, .controls kbd {
       font: 0.95rem Georgia, serif; padding: 0.35rem 0.8rem; border: 1px solid var(--line);
@@ -115,11 +110,11 @@
       <p class="rec" id="rec0"></p>
       <a class="full" id="full0" href="#" target="_blank" rel="noopener">full size &#10530;</a>
       <button class="vote" id="vote0">Vote left (<kbd>1</kbd>)</button>
-      <div class="burprow">
-        <span>Does it burp?</span>
-        <button id="h0" title="Hahaha">&hearts; Haha</button>
-        <button id="n0" title="No">No</button>
-        <span class="tally" id="t0"></span>
+      <div class="burp" id="bw0" data-id="">
+        <em class="burp-q">Does it burp?</em>
+        <button class="ha" id="h0" type="button" title="Haha - yes, it burps">Haha</button>
+        <button class="no" id="n0" type="button" title="No - it does not burp">No</button>
+        <span class="burp-tally" id="t0"></span>
       </div>
     </div>
     <div class="vs">VS</div>
@@ -129,11 +124,11 @@
       <p class="rec" id="rec1"></p>
       <a class="full" id="full1" href="#" target="_blank" rel="noopener">full size &#10530;</a>
       <button class="vote" id="vote1">Vote right (<kbd>2</kbd>)</button>
-      <div class="burprow">
-        <span>Does it burp?</span>
-        <button id="h1" title="Hahaha">&hearts; Haha</button>
-        <button id="n1" title="No">No</button>
-        <span class="tally" id="t1"></span>
+      <div class="burp" id="bw1" data-id="">
+        <em class="burp-q">Does it burp?</em>
+        <button class="ha" id="h1" type="button" title="Haha - yes, it burps">Haha</button>
+        <button class="no" id="n1" type="button" title="No - it does not burp">No</button>
+        <span class="burp-tally" id="t1"></span>
       </div>
     </div>
   </div>
@@ -186,8 +181,10 @@
     // either producer so the tally never silently drops off the bout card.
     var ha = s.haha !== undefined ? s.haha : s.burp_haha;
     var no = s.no !== undefined ? s.no : s.burp_no;
-    if (ha !== undefined || no !== undefined) parts.push("burp: <b>" + (ha || 0) + "</b>&#10007;<b>" + (no || 0) + "</b>");
-    return parts.join(" &middot; ") || "unrated";
+    // Labelled counts, never a bare "X ✗ Y": visitors read an unlabelled
+    // pair as anything but a Haha-vs-No rating.
+    if (ha !== undefined || no !== undefined) parts.push("Haha <b>" + (ha || 0) + "</b> &middot; No <b>" + (no || 0) + "</b>");
+    return parts.join(" &middot; ") || "no votes yet";
   }
 
   // Duel image readiness: a bout is only votable once BOTH strip images have
@@ -235,12 +232,20 @@
     $("full" + i).href = srcOf(s.date);
     armImage(i, srcOf(s.date));
     $("rec" + i).innerHTML = recText(s);
+    var bw = $("bw" + i);
+    bw.setAttribute("data-id", s.date);
     var mine = votedBurp[s.date];
-    $("h" + i).disabled = !!mine;
-    $("n" + i).disabled = !!mine;
-    $("t" + i).textContent = (s.burp_haha !== undefined)
-      ? ((s.burp_haha + (s.burp_no || 0)) ? (s.burp_haha + " Hahaha · " + (s.burp_no || 0) + " No" + (mine ? " · you voted" : "")) : "unrated")
-      : "";
+    if (window.BurpSync && BurpSync.paintBurp) {
+      BurpSync.paintBurp(bw, s.burp_haha, s.burp_no, BurpSync.myChoiceOf(mine),
+        mine === "server" ? "This strip already has your vote." : null);
+      if (mine === "pending") { var ha = $("h" + i), nb = $("n" + i); if (ha) ha.disabled = nb.disabled = true; }
+    } else {
+      $("h" + i).disabled = !!mine;
+      $("n" + i).disabled = !!mine;
+      $("t" + i).textContent = (s.burp_haha !== undefined)
+        ? ((s.burp_haha + (s.burp_no || 0)) ? (s.burp_haha + " Haha · " + (s.burp_no || 0) + " No") : "no votes yet - cast the first vote!")
+        : "";
+    }
   }
 
   function render() {
@@ -303,31 +308,34 @@
     var s = cur[side];
     if (votedBurp[s.date]) return;
     // In-flight guard: a "pending" placeholder disables both buttons while the
-    // POST is in flight (renderCard disables on any truthy votedBurp entry),
-    // so a double-click can't fire two requests. Removed on any failure so the
-    // visitor can retry.
+    // POST is in flight (renderCard disables on "pending"), so a double-click
+    // can't fire two requests. Removed on any failure so the visitor can retry.
     votedBurp[s.date] = "pending";
     renderCard(side);
-    BurpSync.vote(s.date, choice).then(function (r) {
-      var d = r && r.data;
-      if (r.status === 200 && d && d.ok) {
-        if (d.duplicate) {
-          votedBurp[s.date] = "server";
-        } else if (d.strip) {
-          s.burp_haha = d.strip.burp_haha; s.burp_no = d.strip.burp_no;
-          votedBurp[s.date] = choice;
-        }
+    // Server-first: the Worker's answer carries the new shared counts, so the
+    // tally updates immediately from truth (not from local optimism), and the
+    // boards refresh in the same beat.
+    BurpSync.voteBurp(s.date, choice).then(function (res) {
+      s.burp_haha = res.haha; s.burp_no = res.no;
+      votedBurp[s.date] = res.duplicate ? "server" : choice;
+      renderCard(side);
+      setStatus(res.duplicate
+        ? "This strip already has your vote - one vote per strip."
+        : (choice === "haha" ? "Counted: Haha for " + s.date + "." : "Counted: No for " + s.date + "."),
+        res.duplicate ? "err" : "ok");
+      loadBoards(); // "Top burp votes" syncs with the new tally at once
+    }).catch(function (res) {
+      if (res && res.queued) {
+        // Offline/rate-limited: vote kept in this browser, syncs automatically.
+        s.burp_haha = res.haha; s.burp_no = res.no;
+        votedBurp[s.date] = choice;
         renderCard(side);
-        setStatus(choice === "haha" ? "Counted: Hahaha for " + s.date + "." : "Counted: No burp for " + s.date + ".", "ok");
-      } else {
-        delete votedBurp[s.date];
-        renderCard(side);
-        setStatus("Burp vote not counted (" + ((d && d.code) || r.status) + ").", "err");
+        setStatus("Saved in this browser - syncing when the service is reachable.", "err");
+        return;
       }
-    }).catch(function () {
       delete votedBurp[s.date];
       renderCard(side);
-      setStatus("Burp vote not sent — network error.", "err");
+      setStatus("Burp vote not counted (" + ((res && res.data && res.data.code) || (res && res.status) || "error") + ").", "err");
     });
   }
 
@@ -365,7 +373,7 @@
     if (!window.BurpSync || !BurpSync.leaderboard) return;
     BurpSync.leaderboard("burp").then(function (d) {
       renderBoard("lbBurp", boardRows(d), "no votes yet", function (s) {
-        return "<li>" + s.date + " <span>&middot; " + (s.haha || 0) + " Haha / " + (s.no || 0) + " No</span></li>";
+        return "<li>" + s.date + " <span>&middot; Haha " + (s.haha || 0) + " &middot; No " + (s.no || 0) + "</span></li>";
       });
     }).catch(function () { renderBoard("lbBurp", null); });
     BurpSync.leaderboard("elo").then(function (d) {
@@ -395,6 +403,11 @@
   $("n0").onclick = function () { burpVote(0, "no"); };
   $("h1").onclick = function () { burpVote(1, "haha"); };
   $("n1").onclick = function () { burpVote(1, "no"); };
+  // Leaderboards stay in sync with every confirmed vote, not just page load:
+  // burp:voted fires on a server-accepted vote (or duplicate repaint),
+  // burpsync:synced when the offline queue finally drains.
+  window.addEventListener("burp:voted", function () { loadBoards(); });
+  window.addEventListener("burpsync:synced", function () { loadBoards(); });
 
   document.addEventListener("keydown", function (e) {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
