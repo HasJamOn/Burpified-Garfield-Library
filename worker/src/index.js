@@ -690,12 +690,12 @@ async function handleDuelPair(env) {
   while (b === a && guard++ < 10) b = Math.floor(Math.random() * total) + 1;
   if (b === a) b = (a % total) + 1;
   const { results } = await env.DB.prepare(
-    "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE id IN (?, ?)"
+    "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips WHERE id IN (?, ?)"
   ).bind(a, b).all();
   if (results.length !== 2) {
     // Seeding lagged behind TOTAL_STRIPS: fall back to a sequential pair.
     const fb = await env.DB.prepare(
-      "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE id IN (1, 2)"
+      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips WHERE id IN (1, 2)"
     ).all();
     const fbLo = Math.min(1, 2), fbHi = Math.max(1, 2);
     const fbToken = await signDuelToken(env, fbLo, fbHi, nowSec + DUEL_TOKEN_TTL_SECONDS);
@@ -746,9 +746,12 @@ async function handleLeaderboard(request, env, url) {
   // voted strips reorder between queries and the board visibly shuffles on
   // every cache miss. The WHERE clause keeps the matched set to voted strips,
   // so the tie-break sort stays small; the index still serves the scan.
+  // burp_haha/burp_no MUST be selected: stripView renames them to haha/no and
+  // a missing column serializes as an omitted key, which the page renders as
+  // "0 Haha / 0 No" for every row.
   const sql = type === "elo"
-    ? "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE wins + losses > 0 ORDER BY elo DESC, wins DESC, strip_date ASC LIMIT 50"
-    : "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE burp_votes > 0 ORDER BY burp_votes DESC, strip_date ASC LIMIT 50";
+    ? "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips WHERE wins + losses > 0 ORDER BY elo DESC, wins DESC, strip_date ASC LIMIT 50"
+    : "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips WHERE burp_votes > 0 ORDER BY burp_votes DESC, strip_date ASC LIMIT 50";
   try {
     const { results } = await env.DB.prepare(sql).all();
     const body = JSON.stringify({ ok: true, type, board: results.map(stripView) });
@@ -944,4 +947,4 @@ export default {
 
 // Named exports for the unit tests in scripts/test_burp_logic.js (the Workers
 // runtime ignores them; the default export is the entrypoint).
-export { resolveCorsOrigin, signDuelToken, verifyDuelToken, sha256Hex, isQuotaError, handleHealth, applyDuel };
+export { resolveCorsOrigin, signDuelToken, verifyDuelToken, sha256Hex, isQuotaError, handleHealth, applyDuel, handleLeaderboard, handleDuelPair };

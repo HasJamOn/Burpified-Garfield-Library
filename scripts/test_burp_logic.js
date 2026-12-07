@@ -731,6 +731,41 @@ function pendingOf(sb) {
     t("page renders empty + unavailable states",
       /no votes yet/.test(page) && /no duels yet/.test(page) && /leaderboard unavailable/.test(page));
     t("migrate counts votes, not statements", /applied = applyGroups\.length/.test(wk));
+    t("board/duel SQL selects haha+no columns",
+      (wk.match(/SELECT id, strip_date, burp_haha, burp_no, burp_votes/g) || []).length >= 4);
+    t("pair card reads stripView haha/no names",
+      /s\.haha !== undefined \? s\.haha : s\.burp_haha/.test(gen) &&
+      /s\.haha !== undefined \? s\.haha : s\.burp_haha/.test(page));
+  }
+
+  // ------------------------------------------------ leaderboard SQL runtime lock
+  // Run the REAL handlers against a recording mock and assert the SQL they
+  // issue carries burp_haha/burp_no: a missing column serializes as an
+  // omitted JSON key, and the page then shows "0 Haha / 0 No" for every row
+  // (the bug this lock exists for).
+  {
+    const tmp = path.join(os.tmpdir(), "burp-votes-under-test.mjs");
+    fs.copyFileSync(path.join(ROOT, "worker", "src", "index.js"), tmp);
+    const W = await import(pathToFileURL(tmp).href);
+    const sqlSeen = [];
+    const stmt = { all: async () => ({ results: [] }), first: async () => null, run: async () => ({ meta: { changes: 1 } }) };
+    stmt.bind = () => stmt;
+    const mockEnv = {
+      SALT: "testsalt", TOTAL_STRIPS: "17699",
+      DB: { prepare: (sql) => { sqlSeen.push(sql); return stmt; } },
+    };
+    if (!globalThis.caches) globalThis.caches = { default: { match: async () => null, put: async () => {} } };
+    const r1 = new Request("https://burp-votes.example/leaderboard?type=burp");
+    await W.handleLeaderboard(r1, mockEnv, new URL(r1.url));
+    const r2 = new Request("https://burp-votes.example/leaderboard?type=elo");
+    await W.handleLeaderboard(r2, mockEnv, new URL(r2.url));
+    await W.handleDuelPair(mockEnv);
+    const lb = sqlSeen.filter((s) => /LIMIT 50/.test(s));
+    t("handler SQL: both boards select burp_haha+burp_no",
+      lb.length === 2 && lb.every((s) => /burp_haha/.test(s) && /burp_no/.test(s)));
+    const dp = sqlSeen.filter((s) => /WHERE id IN \(\?, \?\)|WHERE id IN \(1, 2\)/.test(s));
+    t("handler SQL: duel-pair selects burp_haha+burp_no",
+      dp.length >= 2 && dp.every((s) => /burp_haha/.test(s) && /burp_no/.test(s)));
   }
 
   console.log(`voting client tests: ${pass} passed, ${fail} failed`);

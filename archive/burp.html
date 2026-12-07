@@ -182,7 +182,11 @@
     var parts = [];
     if (s.wins !== undefined || s.losses !== undefined) parts.push("<b>" + (s.wins || 0) + "W&ndash;" + (s.losses || 0) + "L</b>");
     if (s.elo !== undefined) parts.push("Elo <b>" + s.elo + "</b>");
-    if (s.burp_haha !== undefined) parts.push("burp: <b>" + s.burp_haha + "</b>&#10007;<b>" + (s.burp_no || 0) + "</b>");
+    // The Worker's stripView renames burp_haha/burp_no to haha/no; accept
+    // either producer so the tally never silently drops off the bout card.
+    var ha = s.haha !== undefined ? s.haha : s.burp_haha;
+    var no = s.no !== undefined ? s.no : s.burp_no;
+    if (ha !== undefined || no !== undefined) parts.push("burp: <b>" + (ha || 0) + "</b>&#10007;<b>" + (no || 0) + "</b>");
     return parts.join(" &middot; ") || "unrated";
   }
 
