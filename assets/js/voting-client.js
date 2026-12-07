@@ -458,6 +458,25 @@
   // "server" when the Worker already holds a vote we didn't record.
   function myChoiceOf(v) { return v === "haha" || v === "no" ? v : null; }
 
+  // The Worker's stripView names the counters haha/no; older builds (and the
+  // queue-era local payloads) used burp_haha/burp_no. Accept either producer
+  // so a counted vote never repaints as "no votes yet".
+  function countsOf(st) {
+    st = st || {};
+    var haha = st.burp_haha !== undefined ? st.burp_haha : st.haha;
+    var no = st.burp_no !== undefined ? st.burp_no : st.no;
+    return {
+      haha: haha === undefined || haha === null ? null : (haha || 0),
+      no: no === undefined || no === null ? null : (no || 0),
+    };
+  }
+
+  function fetchStripCounts(date) {
+    return fetch(API + "/votes/" + encodeURIComponent(date), { headers: { accept: "application/json" } })
+      .then(function (res) { return res.json().catch(function () { return {}; }); })
+      .then(function (vd) { return countsOf(vd && vd.strip); });
+  }
+
   // Canonical wording: labelled counts. A bare "X \u2717 Y" pair was too
   // ambiguous (readable as multiplication or as a score against the strip),
   // so every surface names the two rating options explicitly.
@@ -476,7 +495,12 @@
   function paintBurp(el, haha, no, myChoice, note) {
     if (!el || !el.querySelector) return;
     var sp = el.querySelector(".burp-tally");
-    if (sp) sp.textContent = tallyText(haha, no, myChoice);
+    // null counts mean "unknown": keep whatever the visitor last saw rather
+    // than clobbering a real tally with the empty state.
+    if (sp && (haha !== null || no !== null)) sp.textContent = tallyText(haha, no, myChoice);
+    if (haha !== null) el.setAttribute("data-haha", haha);
+    if (no !== null) el.setAttribute("data-no", no);
+    el.setAttribute("data-rated", myChoice || note ? "1" : "0");
     var ha = el.querySelector(".ha"), nb = el.querySelector(".no");
     var locked = !!myChoice || !!note;
     [ha, nb].forEach(function (b) {
@@ -506,10 +530,17 @@
       var d = (r && r.data) || {};
       if (r.status === 200 && d.ok && !d.duplicate) {
         vm[date] = choice; writeJSON(KEY_VOTED, vm);
-        var st = d.strip || {};
-        var res = { ok: true, haha: st.burp_haha || 0, no: st.burp_no || 0, choice: choice };
-        emit("burp:voted", res);
-        return res;
+        var c = countsOf(d.strip);
+        // If this Worker build omits the counts, ask for them rather than
+        // painting a wrong zero over a counted vote.
+        var chain = (c.haha !== null && c.no !== null)
+          ? Promise.resolve(c)
+          : fetchStripCounts(date).then(function (c2) { return c2.haha !== null ? c2 : c; });
+        return chain.then(function (cc) {
+          var res = { ok: true, haha: cc.haha, no: cc.no, choice: choice };
+          emit("burp:voted", res);
+          return res;
+        });
       }
       if (r.status === 200 && d.ok && d.duplicate) {
         vm[date] = "server"; writeJSON(KEY_VOTED, vm);
@@ -518,8 +549,8 @@
         return fetch(API + "/votes/" + encodeURIComponent(date), { headers: { accept: "application/json" } })
           .then(function (res) { return res.json().catch(function () { return {}; }); })
           .then(function (vd) {
-            var s = (vd && vd.strip) || {};
-            var res = { ok: true, duplicate: true, haha: s.burp_haha || 0, no: s.burp_no || 0, choice: null };
+            var c = countsOf(vd && vd.strip);
+            var res = { ok: true, duplicate: true, haha: c.haha, no: c.no, choice: null };
             emit("burp:voted", res);
             return res;
           })
@@ -586,6 +617,17 @@
     var ha = el.querySelector(".ha"), nb = el.querySelector(".no");
     if (ha) ha.disabled = true;
     if (nb) nb.disabled = true; // in-flight guard against double clicks
+    // Instant echo: bump the last painted counts by one the moment the click
+    // lands so the visitor sees acknowledgement before the Worker answers;
+    // the server's reply (or the queue's optimistic value) replaces it after.
+    if (el.getAttribute("data-rated") !== "1") {
+      var eh = (parseInt(el.getAttribute("data-haha"), 10) || 0) + (choice === "haha" ? 1 : 0);
+      var en = (parseInt(el.getAttribute("data-no"), 10) || 0) + (choice === "no" ? 1 : 0);
+      var spE = el.querySelector(".burp-tally");
+      if (spE) spE.textContent = tallyText(eh, en, choice);
+      el.setAttribute("data-haha", eh);
+      el.setAttribute("data-no", en);
+    }
     voteBurp(date, choice).then(function (res) {
       paintBurp(el, res.haha, res.no, res.choice || myChoiceOf(votedMap()[date]),
         res.duplicate ? "This strip already has your vote." : null);

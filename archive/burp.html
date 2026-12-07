@@ -311,6 +311,13 @@
     // POST is in flight (renderCard disables on "pending"), so a double-click
     // can't fire two requests. Removed on any failure so the visitor can retry.
     votedBurp[s.date] = "pending";
+    // Instant echo: bump the visible counts the moment the click lands so the
+    // card acknowledges the vote before the Worker answers; the server's
+    // reply (or the queue's optimistic value) replaces it afterwards.
+    if (s.burp_haha !== undefined) {
+      if (choice === "haha") s.burp_haha = (s.burp_haha || 0) + 1;
+      else s.burp_no = (s.burp_no || 0) + 1;
+    }
     renderCard(side);
     // Server-first: the Worker's answer carries the new shared counts, so the
     // tally updates immediately from truth (not from local optimism), and the

@@ -137,6 +137,56 @@ function pendingOf(sb) {
     t("legacy duel sends dates only, empty token", b.winner_date === "1982-06-12" && b.loser_date === "2001-03-05" && b.duel_token === "" && b.winner_id === undefined);
   }
 
+  // ------------------------------------------------ widget tally payload shapes
+  // Regression lock for the "no votes yet" bug: the Worker's /vote and
+  // /votes/:date answers use stripView keys (haha/no), while older payloads
+  // used burp_haha/burp_no. voteBurp must accept either shape, and when a
+  // response omits counts entirely it must re-fetch /votes/:date instead of
+  // painting 0/0 over a counted vote.
+  {
+    const sb = makeSandbox({ fetch: (rec) => ({ status: 200, data: { ok: true, strip: { date: "2000-11-19", haha: 2, no: 1, votes: 3 } } }) });
+    const res = await sb.win.BurpSync.voteBurp("2000-11-19", "haha");
+    t("voteBurp reads stripView haha/no keys", res.ok && res.haha === 2 && res.no === 1 && res.choice === "haha");
+  }
+  {
+    const sb = makeSandbox({ fetch: (rec) => ({ status: 200, data: { ok: true, strip: { burp_haha: 5, burp_no: 4 } } }) });
+    const res = await sb.win.BurpSync.voteBurp("2000-11-19", "no");
+    t("voteBurp reads legacy burp_haha/burp_no keys", res.ok && res.haha === 5 && res.no === 4);
+  }
+  {
+    let votesFetched = 0;
+    const sb = makeSandbox({ fetch: (rec) => {
+      if (rec.url.endsWith("/votes/2000-11-19")) { votesFetched++; return { status: 200, data: { ok: true, strip: { haha: 7, no: 2 } } }; }
+      return { status: 200, data: { ok: true } }; // /vote answer without counts
+    } });
+    const res = await sb.win.BurpSync.voteBurp("2000-11-19", "haha");
+    t("voteBurp falls back to /votes when reply lacks counts",
+      res.ok && res.haha === 7 && res.no === 2 && votesFetched === 1);
+  }
+  {
+    const sb = makeSandbox({ fetch: (rec) => ({ status: 200, data: { ok: true, duplicate: true, strip: { haha: 1, no: 9 } } }) });
+    const res = await sb.win.BurpSync.voteBurp("2000-11-19", "no");
+    t("duplicate branch reports stripView haha/no counts", res.ok && res.duplicate === true && res.haha === 1 && res.no === 9);
+  }
+  {
+    // paintBurp must keep the last real tally when counts are unknown (null),
+    // never clobber it with the empty state.
+    const sb = makeSandbox();
+    const tally = { textContent: "" };
+    const el = {
+      _attrs: {},
+      setAttribute(k, v) { this._attrs[k] = v; },
+      getAttribute(k) { return this._attrs[k] !== undefined ? this._attrs[k] : null; },
+      querySelector(sel) { return sel === ".burp-tally" ? tally : null; },
+    };
+    sb.win.BurpSync.paintBurp(el, 3, 1, "haha");
+    const painted = tally.textContent;
+    sb.win.BurpSync.paintBurp(el, null, null, null, null);
+    t("paintBurp writes a labelled tally", /Haha\s*3/.test(painted) && /No\s*1/.test(painted));
+    t("paintBurp with null counts does not rewrite the tally", tally.textContent === painted);
+    t("paintBurp records counts as data attributes", String(el.getAttribute("data-haha")) === "3" && String(el.getAttribute("data-no")) === "1");
+  }
+
   // ------------------------------------------------ queue basics
   {
     const sb = makeSandbox();
