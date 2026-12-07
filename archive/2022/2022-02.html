@@ -139,7 +139,7 @@ function toast(msg){var t=document.getElementById("burp-toast");
 document.querySelectorAll(".burp").forEach(function(el){tally(el);
   el.querySelector(".ha").onclick=function(){vote(el,"haha");};
   el.querySelector(".no").onclick=function(){vote(el,"no");};});
-function sync(){if(!window.BurpSync)return;
+function sharedSync(){if(!window.BurpSync)return;
   var m=location.pathname.match(/(\d{4})-(\d{2})\.html$/);
   var ids=[];document.querySelectorAll(".burp").forEach(function(el){ids.push(el.getAttribute("data-id"));});
   var jobs=[];
@@ -150,7 +150,7 @@ function sync(){if(!window.BurpSync)return;
     var d=r&&r.data;if(d&&d.ok&&d.voted){d.voted.forEach(function(dt){serverVoted[dt]="server";});
       document.querySelectorAll(".burp").forEach(tally);}}).catch(function(){}));
   return Promise.all(jobs);}
-if(window.BurpSync&&BurpSync.month){sync();}else{window.addEventListener("load",sync,{once:true});}
+if(window.BurpSync&&BurpSync.month){sharedSync();}else{window.addEventListener("load",sharedSync,{once:true});}
 </script>
 
 <!-- voting-sync -->
