@@ -117,13 +117,15 @@ function invalidDuelTokenResponse(env) {
   );
 }
 
-function quotaResponse(env, err) {
+function quotaResponse(env, err, message) {
   if (err) logError(env, "quota", err);
   return json(
     {
       ok: false,
       code: "DAILY_QUOTA_REACHED",
-      message:
+      // Read-only routes pass their own wording: "your vote was saved
+      // locally" is false comfort on a GET that wrote nothing.
+      message: message ||
         "Global vote limit reached for today! Cloudflare's free daily quota resets at 00:00 UTC. Your vote has been saved locally in your browser.",
     },
     503,
@@ -603,6 +605,9 @@ async function handleMigrate(request, env) {
   const nowSec = Math.floor(Date.now() / 1000);
   const stmts = [];
   const rejected = [];
+  // Strip ids resolved in phase 1, reused in phase 2: re-resolving there
+  // doubled the D1 row reads for every imported vote.
+  const resolvedAt = [];
   let accepted = 0;
 
   for (let i = 0; i < body.items.length; i++) {
@@ -614,11 +619,13 @@ async function handleMigrate(request, env) {
       const r = await resolveStripId(env, it.date !== undefined ? it.date : it.strip_id);
       if (!r.ok) { rejected.push(i); continue; }
       itemKey = "burp:" + r.value + ":" + it.choice;
+      resolvedAt[i] = { id: r.value };
     } else if (it.kind === "duel") {
       const wr = await resolveStripId(env, it.winner !== undefined ? it.winner : it.winner_date);
       const lr = await resolveStripId(env, it.loser !== undefined ? it.loser : it.loser_date);
       if (!wr.ok || !lr.ok || wr.value === lr.value) { rejected.push(i); continue; }
       itemKey = "duel:" + Math.min(wr.value, lr.value) + ":" + Math.max(wr.value, lr.value);
+      resolvedAt[i] = { w: wr.value, l: lr.value };
     } else {
       rejected.push(i);
       continue;
@@ -637,33 +644,34 @@ async function handleMigrate(request, env) {
     const claimed = await env.DB.batch(stmts);
     // Only apply votes for items THIS call claimed (INSERT OR IGNORE with
     // changes===1); re-importing the same file claims nothing and applies
-    // nothing, so counts can never double.
-    const applyStmts = [];
+    // nothing, so counts can never double. Statements are grouped per item so
+    // `imported` counts imported VOTES, not SQL statements (a duel is one
+    // vote but two statements).
+    const applyGroups = [];
     for (let i = 0; i < body.items.length; i++) {
       const it = body.items[i];
       if (!claimed[i] || !claimed[i].meta || claimed[i].meta.changes !== 1) continue;
+      const res = resolvedAt[i];
+      if (!res) continue;
       if (it.kind === "burp") {
-        const r = await resolveStripId(env, it.date !== undefined ? it.date : it.strip_id);
-        if (!r.ok) continue;
-        applyStmts.push(
+        applyGroups.push([
           it.choice === "haha"
-            ? env.DB.prepare("UPDATE strips SET burp_haha = burp_haha + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(r.value)
-            : env.DB.prepare("UPDATE strips SET burp_no = burp_no + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(r.value)
-        );
-      } else if (it.kind === "duel") {
-        const wr = await resolveStripId(env, it.winner !== undefined ? it.winner : it.winner_date);
-        const lr = await resolveStripId(env, it.loser !== undefined ? it.loser : it.loser_date);
-        if (!wr.ok || !lr.ok) continue;
-        applyStmts.push(
-          env.DB.prepare("UPDATE strips SET wins = wins + 1, elo = MIN(3000, elo + 8) WHERE id = ?").bind(wr.value),
-          env.DB.prepare("UPDATE strips SET losses = losses + 1, elo = MAX(100, elo - 8) WHERE id = ?").bind(lr.value)
-        );
+            ? env.DB.prepare("UPDATE strips SET burp_haha = burp_haha + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(res.id)
+            : env.DB.prepare("UPDATE strips SET burp_no = burp_no + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(res.id)
+        ]);
+      } else {
+        applyGroups.push([
+          env.DB.prepare("UPDATE strips SET wins = wins + 1, elo = MIN(3000, elo + 8) WHERE id = ?").bind(res.w),
+          env.DB.prepare("UPDATE strips SET losses = losses + 1, elo = MAX(100, elo - 8) WHERE id = ?").bind(res.l)
+        ]);
       }
     }
+    const applyStmts = [];
+    for (const g of applyGroups) applyStmts.push(...g);
     let applied = 0;
     if (applyStmts.length) {
-      const r2 = await env.DB.batch(applyStmts);
-      applied = r2.length;
+      await env.DB.batch(applyStmts);
+      applied = applyGroups.length;
     }
     return json({ ok: true, imported: applied, rejected: rejected.length }, 200, env);
   } catch (err) {
@@ -713,7 +721,9 @@ async function handleVotes(env, idRaw) {
     if (!row) return json({ ok: false, code: "NOT_FOUND", message: "no such strip" }, 404, env);
     return json({ ok: true, strip: stripView(row) }, 200, env);
   } catch (err) {
-    if (isQuotaError(err)) return quotaResponse(env, err);
+    if (isQuotaError(err)) {
+      return quotaResponse(env, err, "The shared service hit its daily row limit. Tallies refresh after 00:00 UTC.");
+    }
     throw err;
   }
 }
@@ -732,9 +742,13 @@ async function handleLeaderboard(request, env, url) {
     return new Response(cached.body, { status: cached.status, headers });
   }
 
+  // strip_date ASC breaks score ties deterministically: without it, equally
+  // voted strips reorder between queries and the board visibly shuffles on
+  // every cache miss. The WHERE clause keeps the matched set to voted strips,
+  // so the tie-break sort stays small; the index still serves the scan.
   const sql = type === "elo"
-    ? "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE wins + losses > 0 ORDER BY elo DESC, wins DESC LIMIT 50"
-    : "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE burp_votes > 0 ORDER BY burp_votes DESC LIMIT 50";
+    ? "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE wins + losses > 0 ORDER BY elo DESC, wins DESC, strip_date ASC LIMIT 50"
+    : "SELECT id, strip_date, burp_votes, elo, wins, losses FROM strips WHERE burp_votes > 0 ORDER BY burp_votes DESC, strip_date ASC LIMIT 50";
   try {
     const { results } = await env.DB.prepare(sql).all();
     const body = JSON.stringify({ ok: true, type, board: results.map(stripView) });
@@ -749,7 +763,9 @@ async function handleLeaderboard(request, env, url) {
     if (request.ctx) request.ctx.waitUntil(cache.put(cacheKey, new Response(body, { status: 200, headers: storeHeaders })));
     return res;
   } catch (err) {
-    if (isQuotaError(err)) return quotaResponse(env, err);
+    if (isQuotaError(err)) {
+      return quotaResponse(env, err, "The shared service hit its daily row limit. Leaderboards and tallies refresh after 00:00 UTC.");
+    }
     throw err;
   }
 }
@@ -785,7 +801,9 @@ async function handleMonth(request, env, ym) {
     if (request.ctx) request.ctx.waitUntil(cache.put(cacheKey, new Response(body, { status: 200, headers: storeHeaders })));
     return res;
   } catch (err) {
-    if (isQuotaError(err)) return quotaResponse(env, err);
+    if (isQuotaError(err)) {
+      return quotaResponse(env, err, "The shared service hit its daily row limit. Leaderboards and tallies refresh after 00:00 UTC.");
+    }
     throw err;
   }
 }

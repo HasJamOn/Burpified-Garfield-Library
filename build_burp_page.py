@@ -363,20 +363,38 @@ TEMPLATE = r"""<!DOCTYPE html>
     }).catch(function () {});
   }
 
+  // The Worker answers /leaderboard with {ok, type, board:[...]}. Older
+  // shapes (rows/items) are tolerated; anything else means "unavailable",
+  // which must render as a message - never as a silently empty <ul>.
+  function boardRows(d) {
+    if (!d || !d.ok) return null;
+    var b = d.board || d.rows || d.items;
+    return Array.isArray(b) ? b : null;
+  }
+
+  function renderBoard(elId, rows, emptyMsg, fmt) {
+    var el = $(elId);
+    if (!el) return;
+    if (rows === null) {
+      el.innerHTML = "<li>leaderboard unavailable right now &mdash; try reloading.</li>";
+      return;
+    }
+    if (!rows.length) { el.innerHTML = "<li>" + emptyMsg + "</li>"; return; }
+    el.innerHTML = rows.slice(0, 10).map(fmt).join("");
+  }
+
   function loadBoards() {
     if (!window.BurpSync || !BurpSync.leaderboard) return;
     BurpSync.leaderboard("burp").then(function (d) {
-      var rows = d && d.ok ? d.rows || d.items || [] : [];
-      $("lbBurp").innerHTML = rows.slice(0, 10).map(function (s) {
+      renderBoard("lbBurp", boardRows(d), "no votes yet", function (s) {
         return "<li>" + s.date + " <span>&middot; " + (s.haha || 0) + " Haha / " + (s.no || 0) + " No</span></li>";
-      }).join("") || "<li>no votes yet</li>";
-    }).catch(function () {});
+      });
+    }).catch(function () { renderBoard("lbBurp", null); });
     BurpSync.leaderboard("elo").then(function (d) {
-      var rows = d && d.ok ? d.rows || d.items || [] : [];
-      $("lbElo").innerHTML = rows.slice(0, 10).map(function (s) {
+      renderBoard("lbElo", boardRows(d), "no duels yet", function (s) {
         return "<li>" + s.date + " <span>&middot; " + s.elo + " Elo (" + (s.wins || 0) + "&ndash;" + (s.losses || 0) + ")</span></li>";
-      }).join("") || "<li>no duels yet</li>";
-    }).catch(function () {});
+      });
+    }).catch(function () { renderBoard("lbElo", null); });
   }
 
 

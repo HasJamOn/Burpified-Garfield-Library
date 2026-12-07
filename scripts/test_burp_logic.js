@@ -712,6 +712,27 @@ function pendingOf(sb) {
       /strip_id/.test(wk) && /choice/.test(wk));
   }
 
+  // ------------------------------------------------ leaderboard display parity
+  // The Worker serializes a board as {ok, type, board:[...]}. The page that
+  // renders it must read that same field: an earlier generator read
+  // d.rows/d.items, so both boards silently rendered empty forever (and the
+  // `|| "no votes yet"` fallback was dead code, since [].map() is truthy).
+  {
+    const wk = fs.readFileSync(path.join(ROOT, "worker", "src", "index.js"), "utf8");
+    const gen = fs.readFileSync(path.join(ROOT, "build_burp_page.py"), "utf8");
+    const page = fs.readFileSync(path.join(ROOT, "archive", "burp.html"), "utf8");
+    t("worker leaderboard returns board[]", /board: results\.map\(stripView\)/.test(wk));
+    t("worker boards tie-break deterministically",
+      /ORDER BY burp_votes DESC, strip_date ASC/.test(wk) &&
+      /ORDER BY elo DESC, wins DESC, strip_date ASC/.test(wk));
+    t("page reads d.board (not rows/items)",
+      /d\.board \|\| d\.rows \|\| d\.items/.test(gen) &&
+      /d\.board \|\| d\.rows \|\| d\.items/.test(page));
+    t("page renders empty + unavailable states",
+      /no votes yet/.test(page) && /no duels yet/.test(page) && /leaderboard unavailable/.test(page));
+    t("migrate counts votes, not statements", /applied = applyGroups\.length/.test(wk));
+  }
+
   console.log(`voting client tests: ${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })().catch((e) => { console.error("test harness error:", e); process.exit(1); });
