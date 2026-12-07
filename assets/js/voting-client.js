@@ -8,8 +8,11 @@
  *   - This module wraps localStorage.setItem, watches those two keys, diffs
  *     the change, and queues each NEW vote in `burpSync.pending` for async
  *     sync. No page logic changes were needed beyond this <script> tag.
- *   - Nothing is fetched automatically on page load: only vote submissions,
- *     the one-time migration, and queue flushes ever hit the network.
+ *   - The month tally is prefetched once per visit, at DOMContentLoaded
+ *     instead of window load: it is the same request the page's sharedSync
+ *     makes anyway, just started earlier and shared, so shared counts appear
+ *     without a late jump. Vote submissions, the one-time migration, and
+ *     queue flushes remain the only network writes.
  *   - On DAILY_QUOTA_REACHED / RATE_LIMITED / offline, votes stay queued in
  *     localStorage and retry on a timer + when the connection returns, with
  *     a clear status banner explaining what happened and when the global
@@ -108,11 +111,18 @@
     var b = ensureBanner();
     b.querySelector("#burp-sync-banner-msg").innerHTML = html;
     b.style.display = "block";
+    raiseToast();
   }
 
   function hideBanner() {
     if (bannerEl) bannerEl.style.display = "none";
+    lowerToast();
   }
+
+  // The page's inline toast (#burp-toast) also lives at the bottom of the
+  // viewport; never let the banner sit on top of it.
+  function raiseToast() { var t = document.getElementById("burp-toast"); if (t) t.style.bottom = "76px"; }
+  function lowerToast() { var t = document.getElementById("burp-toast"); if (t) t.style.bottom = "18px"; }
 
   // ------------------------------------------------------------ queue
 
@@ -146,7 +156,33 @@
   }
 
   var flushing = false;
+  var flushTimer = null;
   var queueSeq = 0;
+
+  // Debounced "sync now" kick. Votes that land after boot used to sit in the
+  // queue until the 5-minute retry sweep, a reload, or the online event —
+  // while the page's toast already promised "syncing to the shared tally…".
+  // A burst of clicks coalesces into a single flush pass.
+  function scheduleFlush(ms) {
+    if (flushTimer) clearTimeout(flushTimer);
+    flushTimer = setTimeout(function () { flushTimer = null; flush(); }, ms || 350);
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  // Lock a strip's buttons after the server says it already has this vote,
+  // so the visitor can't click into a dedup loop.
+  function lockStrip(date, why) {
+    var el = document.querySelector('.burp[data-id="' + date + '"]');
+    if (!el || !el.querySelector) return;
+    var ha = el.querySelector(".ha"), no = el.querySelector(".no");
+    if (ha) { ha.disabled = true; ha.style.opacity = "0.55"; ha.title = why || ""; }
+    if (no) { no.disabled = true; no.style.opacity = "0.55"; no.title = why || ""; }
+  }
 
   function flush() {
     if (flushing) return;
@@ -156,6 +192,7 @@
     var batch = q.slice(0, FLUSH_BATCH);
     var chain = Promise.resolve();
     var stopped = false;
+    var sawDuplicate = false;
 
     batch.forEach(function (entry) {
       chain = chain.then(function () {
@@ -180,6 +217,17 @@
             // drop this item from the queue
             var cur = pending();
             writeJSON(KEY_PENDING, cur.filter(function (x) { return x.ts !== entry.ts; }));
+            if (entry.p.kind === "burp" && r.data && r.data.duplicate) {
+              // The server already has this vote (same anon id, or same
+              // connection within 24h). Never swallow it silently: the page
+              // showed "Counted" optimistically, so answer with the server's
+              // own words, lock the strip against a re-vote loop, and let
+              // refreshServerTallies() put the real shared numbers back.
+              sawDuplicate = true;
+              showBanner("\u2139\ufe0f " + escapeHtml(r.data.message || "You already voted for this strip."));
+              lockStrip(entry.p.date, r.data.message);
+              try { window.dispatchEvent(new CustomEvent("burpsync:duplicate", { detail: { date: entry.p.date } })); } catch (e) {}
+            }
           } else if (r.status === 429 || r.status === 503 || (r.data && r.data.code)) {
             stopped = true;
             if (r.data && r.data.code === "RATE_LIMITED") {
@@ -213,7 +261,19 @@
     // The queue stays in localStorage; the retry timer / online event re-runs.
     chain.then(function () {
       flushing = false;
-      if (!pending().length) hideBanner();
+      if (!pending().length) {
+        // Queue drained: every vote reached the server. Unless the visitor
+        // just got a duplicate notice (keep that banner up), clear the error
+        // banner, then refresh the visible tallies from server truth so they
+        // see shared numbers — including anyone else's votes — not just this
+        // browser's optimism.
+        if (!sawDuplicate) hideBanner();
+        refreshServerTallies();
+        try { window.dispatchEvent(new CustomEvent("burpsync:synced")); } catch (e) {}
+      } else if (!stopped) {
+        // items queued while this pass was in flight: sync them right away
+        scheduleFlush(500);
+      }
     }).catch(function () {
       flushing = false; // offline / network error: keep queue, retry later
       // Never fail silently: tell the visitor the sync couldn't reach the
@@ -243,6 +303,7 @@
 
   function check() {
     // "Does it Burp?": {date:[haha,no]} - queue every increment since last look.
+    var queued = false;
     var now = readJSON(KEY_DOESITBURP, {});
     var was = snapshots.burp || {};
     Object.keys(now).forEach(function (date) {
@@ -251,8 +312,8 @@
       var o = was[date] || [0, 0];
       var dh = (n[0] || 0) - (o[0] || 0);
       var dn = (n[1] || 0) - (o[1] || 0);
-      for (var i = 0; i < dh; i++) queue({ kind: "burp", date: date, choice: "haha" });
-      for (var j = 0; j < dn; j++) queue({ kind: "burp", date: date, choice: "no" });
+      for (var i = 0; i < dh; i++) { queue({ kind: "burp", date: date, choice: "haha" }); queued = true; }
+      for (var j = 0; j < dn; j++) { queue({ kind: "burp", date: date, choice: "no" }); queued = true; }
     });
 
     // Burp vs. Burp: a NEW bout appends exactly one hist entry.
@@ -262,10 +323,12 @@
       var last = len ? s2.hist[len - 1] : null;
       if (snapshots.bvbHistLen === len - 1 && last) {
         queue({ kind: "duel", winner: last.w, loser: last.l });
+        queued = true;
       }
       // any other change (undo, import, reset) is not a new vote: ignore it.
     }
     snapshot();
+    if (queued) scheduleFlush();
   }
 
   var origSetItem = Storage.prototype.setItem;
@@ -304,15 +367,75 @@
     });
   }
 
+  // ------------------------------------------------- shared-tally reads
+
+  function currentYM() {
+    var loc = (window.location && window.location.pathname) || "";
+    var m = loc.match(/(\d{4})-(\d{2})\.html$/);
+    return m ? m[1] + "-" + m[2] : null;
+  }
+
+  var monthCache = {};
+  var MONTH_CACHE_MS = 20000;
+
+  function monthFetch(ym) {
+    return fetch(API + "/month/" + encodeURIComponent(ym), { headers: { accept: "application/json" } })
+      .then(function (res) { return res.json().catch(function () { return {}; }); });
+  }
+
+  function monthCached(ym) {
+    var now = Date.now(), c = monthCache[ym];
+    if (c && now - c.at < MONTH_CACHE_MS) return c.promise;
+    var p = monthFetch(ym);
+    monthCache[ym] = { at: now, promise: p };
+    return p;
+  }
+
+  // Start the month fetch at DOMContentLoaded. The page's inline sharedSync
+  // runs at window load (after every image) and calls BurpSync.month — with
+  // this warm-up it resolves from the in-flight promise instead of a cold
+  // request, so shared counts appear as early as the network allows. The
+  // noop catch keeps an offline warm-up from logging an unhandled rejection;
+  // the page attaches its own handler when sharedSync runs.
+  function warmMonthCache() {
+    var ym = currentYM();
+    if (ym) monthCached(ym).catch(function () {});
+  }
+
+  // Re-render the month page's tallies from server truth after a sync pass
+  // drains the queue. Mirrors the page's inline tally format exactly; the
+  // "you voted" suffix is preserved from this browser's voted map so the
+  // visitor keeps their confirmed state. Bypasses the cache on purpose.
+  function refreshServerTallies() {
+    var ym = currentYM();
+    if (!ym || !document.querySelector(".burp-tally")) return;
+    monthFetch(ym).then(function (d) {
+      if (!d || !d.ok || !d.strips) return;
+      monthCache[ym] = { at: Date.now(), promise: Promise.resolve(d) };
+      var votedMap = readJSON("doesItBurp.voted.v1", {}) || {};
+      d.strips.forEach(function (s) {
+        var el = document.querySelector('.burp[data-id="' + s.date + '"]');
+        if (!el || !el.querySelector) return;
+        var sp = el.querySelector(".burp-tally");
+        if (!sp) return;
+        var haha = s.haha || 0, no = s.no || 0;
+        sp.textContent = (haha + no)
+          ? (haha + " Hahaha \u00B7 " + no + " No" + (votedMap[s.date] ? " \u00B7 you voted" : ""))
+          : "unrated \u2014 cast the first vote!";
+      });
+    }).catch(function () {});
+  }
+
   // ------------------------------------------------- boot
 
   function boot() {
     snapshot();
     migrateOnce();
-    if (pending().length) {
-      flush();
-      setInterval(function () { if (pending().length) flush(); }, RETRY_MS);
-    }
+    warmMonthCache();
+    if (pending().length) flush();
+    // Arm the retry sweep unconditionally: the queue is usually empty at boot
+    // and fills with the visitor's first vote minutes later.
+    setInterval(function () { if (pending().length) flush(); }, RETRY_MS);
     window.addEventListener("online", function () { if (pending().length) flush(); });
   }
 
@@ -330,10 +453,9 @@
     pending: pending,
     anon: anonId,
     // shared-tally reads (server is the source of truth for displayed counts)
-    month: function (ym) {
-      return fetch(API + "/month/" + encodeURIComponent(ym), { headers: { accept: "application/json" } })
-        .then(function (res) { return res.json().catch(function () { return {}; }); });
-    },
+    // month() is cache-deduped: the boot warm-up and the page's sharedSync
+    // share one in-flight request; refreshServerTallies bypasses the cache.
+    month: monthCached,
     leaderboard: function (type) {
       return fetch(API + "/leaderboard?type=" + encodeURIComponent(type || "burp"), { headers: { accept: "application/json" } })
         .then(function (res) { return res.json().catch(function () { return {}; }); });

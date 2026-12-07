@@ -214,13 +214,30 @@ function pendingOf(sb) {
 
   // ------------------------------------------------ localStorage watcher: doesItBurp diffs
   {
-    const sb = makeSandbox({ fetch: () => ({ status: 200, data: { ok: true } }) });
+    // Offline responder: flush attempts fail, so queued items stay put — that
+    // lets us assert the diffing while also proving a NEW vote auto-flushes
+    // immediately instead of waiting for the 5-minute retry sweep.
+    const sb = makeSandbox({ fetch: () => "REJECT" });
     sb.win.localStorage.setItem("doesItBurp.v1", JSON.stringify({ "1982-06-12": [1, 0] }));
     await tick(); await tick();
     t("new doesItBurp tally queues one burp vote", pendingOf(sb).length === 1 && pendingOf(sb)[0].p.choice === "haha");
+    t("queued vote auto-flushes without waiting for the retry sweep",
+      sb.calls.some((c) => c.url.endsWith("/vote") && c.body.strip_id === "1982-06-12" && c.body.choice === "haha"));
     sb.win.localStorage.setItem("doesItBurp.v1", JSON.stringify({ "1982-06-12": [1, 1], "2020-02-02": [0, 1] }));
     await tick(); await tick();
     t("increment diffs into exactly the new votes", pendingOf(sb).length === 3);
+  }
+
+  // ------------------------------------------------ flush: duplicate vote is surfaced, not swallowed
+  {
+    const sb = makeSandbox({ fetch: () => ({ status: 200, data: { ok: true, duplicate: true, message: "You already voted for this strip." } }) });
+    sb.win.BurpSync.queue({ kind: "burp", date: "1999-12-31", choice: "haha" });
+    sb.win.BurpSync.flush();
+    await tick(); await tick();
+    t("duplicate drops the queue item", pendingOf(sb).length === 0);
+    const banner = sb.document.body._children.find((c) => c.id === "burp-sync-banner");
+    t("duplicate shows the server's message instead of failing silently",
+      banner && banner.style.display === "block" && /already voted/i.test((banner._msg || {})._html || ""));
   }
 
   // ------------------------------------------------ one-time migration (boot with pre-existing v2 history)
