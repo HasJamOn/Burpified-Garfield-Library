@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Recreate a Petr Zika-style Garfield comics archive (year/month HTML pages)
-with the last panel of every strip replaced by a custom panel image.
+with the last panel of every strip replaced by the burp punchline panel image.
 
 Usage:
   1. Process a local directory of comic strips (e.g. YYYY-MM-DD.png/gif/jpg):
@@ -745,10 +745,10 @@ def build_copyright_page(output_dir: Path) -> None:
 </head>
 <body>
   {site_header('', active='copyright')}
-  <main>
+  <main class="doc">
   <h1>Copyright &amp; Takedown</h1>
   <p><strong>Garfield and all related characters, strips, names, and artwork are &copy; Jim Davis / Paws, Inc.</strong> (distributed via GoComics and others). This site claims no ownership over the original strips.</p>
-  <p>This archive is a <strong>transformative, non-commercial project</strong>: the last panel of every strip has been replaced with a custom panel for commentary/parody purposes. Original panels are not reproduced in unaltered form here beyond what is incidentally needed for that transformation.</p>
+  <p>This archive is a <strong>transformative, non-commercial project</strong>: the last panel of every strip is replaced with an existing original <em>Garfield</em> first panel used as the burp punchline bit, keeping the strip's overall layout and panel flow intact. The replacement repurposes existing artwork for commentary/parody purposes, and this site claims no ownership over any panel shown.</p>
   <div class="box">
     <h2>Requesting removal</h2>
     <p>If you are a rights holder (or their agent) and believe any content here infringes your rights, contact the site operator with:</p>
