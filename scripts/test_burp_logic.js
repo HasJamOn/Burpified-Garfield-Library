@@ -779,6 +779,7 @@ function pendingOf(sb) {
     const wk = fs.readFileSync(path.join(ROOT, "worker", "src", "index.js"), "utf8");
     const gen = fs.readFileSync(path.join(ROOT, "build_burp_page.py"), "utf8");
     const page = fs.readFileSync(path.join(ROOT, "archive", "burp.html"), "utf8");
+    const monthSrc = fs.readFileSync(path.join(ROOT, "archive", "2000", "2000-11.html"), "utf8");
     t("worker leaderboard returns board[]", /board: results\.map\(stripView\)/.test(wk));
     t("worker boards tie-break deterministically",
       /ORDER BY burp_votes DESC, strip_date ASC/.test(wk) &&
@@ -787,7 +788,16 @@ function pendingOf(sb) {
       /d\.board \|\| d\.rows \|\| d\.items/.test(gen) &&
       /d\.board \|\| d\.rows \|\| d\.items/.test(page));
     t("page renders empty + unavailable states",
-      /no votes yet/.test(page) && /no duels yet/.test(page) && /leaderboard unavailable/.test(page));
+      /no Hahas yet/.test(page) && /no Nos yet/.test(page) &&
+      /no duels yet/.test(page) && /leaderboard unavailable/.test(page));
+    // Board split: total-votes ranked activity, not opinion; the two boards
+    // rank by haha/no with a date tie-break, and rows deep-link to the
+    // strip's month-page anchor (#YYYY-MM-DD).
+    t("burp boards split into Most Hahas / Most Nos",
+      /Most Hahas/.test(page) && /Most Nos/.test(page) && !/Top burp votes/.test(page) &&
+      /byCount\("haha"\)/.test(page) && /byCount\("no"\)/.test(page));
+    t("board rows link to month-page strip anchors",
+      /boardRow/.test(page) && /\.html#' \+ d/.test(page) && /<div class="strip" id="/.test(monthSrc));
     t("migrate counts votes, not statements", /applied = applyGroups\.length/.test(wk));
     t("board/duel SQL selects haha+no columns",
       (wk.match(/SELECT id, strip_date, burp_haha, burp_no, burp_votes/g) || []).length >= 4);

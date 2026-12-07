@@ -986,7 +986,7 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
             dims = png_dimensions(output_dir / str(y) / rel_img)
             size_attrs = f' width="{dims[0]}" height="{dims[1]}"' if dims else ""
             strip_lines.append(
-                f'  <div class="strip"><h3>{y}-{m:02d}-{d:02d}</h3>'
+                f'  <div class="strip" id="{y}-{m:02d}-{d:02d}"><h3>{y}-{m:02d}-{d:02d}</h3>'
                 f'<img src="{html.escape(rel_img)}" alt="Garfield strip {y}-{m:02d}-{d:02d} (Burpified)"'
                 f' loading="lazy"{size_attrs}>'
                 f'<div class="burp" data-id="{html.escape(Path(rel_img).stem)}">'

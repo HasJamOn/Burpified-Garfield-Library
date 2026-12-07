@@ -99,6 +99,9 @@ TEMPLATE = r"""<!DOCTYPE html>
     .board ol { margin: 0; padding-left: 1.4rem; }
     .board li { margin: 0.25rem 0; font-size: 0.95rem; }
     .board li span { color: var(--mut); }
+    /* board rows deep-link to the strip's month page (#YYYY-MM-DD anchor) */
+    .board li a { color: var(--fg); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 2px; }
+    .board li a:hover { text-decoration-color: currentColor; }
     .lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: none; align-items: center; justify-content: center; z-index: 50; }
     .lightbox.open { display: flex; }
     .lightbox img { max-width: 96vw; max-height: 96vh; cursor: zoom-in; }
@@ -164,7 +167,8 @@ TEMPLATE = r"""<!DOCTYPE html>
   </p>
 
   <div class="boards">
-    <div class="board"><h2>Top burp votes</h2><ol id="lbBurp"></ol></div>
+    <div class="board"><h2>Most Hahas</h2><ol id="lbHaha"></ol></div>
+    <div class="board"><h2>Most Nos</h2><ol id="lbNo"></ol></div>
     <div class="board"><h2>Top Elo</h2><ol id="lbElo"></ol></div>
   </div>
 
@@ -356,7 +360,7 @@ TEMPLATE = r"""<!DOCTYPE html>
         ? "This strip already has your vote - one vote per strip."
         : (choice === "haha" ? "Counted: Haha for " + s.date + "." : "Counted: No for " + s.date + "."),
         res.duplicate ? "err" : "ok");
-      loadBoards(); // "Top burp votes" syncs with the new tally at once
+      loadBoards(); // "Most Hahas"/"Most Nos" sync with the new tally at once
     }).catch(function (res) {
       if (res && res.queued) {
         // Offline/rate-limited: vote kept in this browser, syncs automatically.
@@ -402,16 +406,45 @@ TEMPLATE = r"""<!DOCTYPE html>
     el.innerHTML = rows.slice(0, 10).map(fmt).join("");
   }
 
+  // Total votes measured activity, not opinion (a 50/50 strip with 100 votes
+  // outranked a unanimous one with 40), so the burp board is split into the
+  // two rankings people actually care about: most confirmed burrs (Hahas)
+  // and most denied burrs (Nos). One /leaderboard fetch feeds both; ties
+  // break by date so the board is stable across refreshes.
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function boardRow(s, tail) {
+    var d = /^\d{4}-\d{2}-\d{2}$/.test(s.date) ? s.date : "";
+    var label = d ? '<a href="' + s.date.slice(0, 4) + "/" + s.date + '.html#' + d + '">' + d + "</a>" : esc(String(s.date || ""));
+    return "<li>" + label + " <span>&middot; " + tail + "</span></li>";
+  }
+  function burpTail(s) {
+    return "Haha " + (s.haha || 0) + " &middot; No " + (s.no || 0);
+  }
+  function byCount(field) {
+    return function (a, b) {
+      var c = (b[field] || 0) - (a[field] || 0);
+      return c !== 0 ? c : String(a.date).localeCompare(String(b.date));
+    };
+  }
   function loadBoards() {
     if (!window.BurpSync || !BurpSync.leaderboard) return;
     BurpSync.leaderboard("burp").then(function (d) {
-      renderBoard("lbBurp", boardRows(d), "no votes yet", function (s) {
-        return "<li>" + s.date + " <span>&middot; Haha " + (s.haha || 0) + " &middot; No " + (s.no || 0) + "</span></li>";
+      var rows = boardRows(d);
+      if (rows === null) { renderBoard("lbHaha", null); renderBoard("lbNo", null); return; }
+      var hahas = rows.filter(function (s) { return (s.haha || 0) > 0; }).sort(byCount("haha"));
+      var nos = rows.filter(function (s) { return (s.no || 0) > 0; }).sort(byCount("no"));
+      renderBoard("lbHaha", hahas, "no Hahas yet &mdash; cast the first vote!", function (s) {
+        return boardRow(s, burpTail(s));
       });
-    }).catch(function () { renderBoard("lbBurp", null); });
+      renderBoard("lbNo", nos, "no Nos yet &mdash; cast the first vote!", function (s) {
+        return boardRow(s, burpTail(s));
+      });
+    }).catch(function () { renderBoard("lbHaha", null); renderBoard("lbNo", null); });
     BurpSync.leaderboard("elo").then(function (d) {
       renderBoard("lbElo", boardRows(d), "no duels yet", function (s) {
-        return "<li>" + s.date + " <span>&middot; " + s.elo + " Elo (" + (s.wins || 0) + "&ndash;" + (s.losses || 0) + ")</span></li>";
+        return boardRow(s, s.elo + " Elo (" + (s.wins || 0) + "&ndash;" + (s.losses || 0) + ")");
       });
     }).catch(function () { renderBoard("lbElo", null); });
   }

@@ -60,3 +60,18 @@ html.dark footer { background: #1f232b !important; color: #9aa1ad; border-top-co
 html.dark footer span { color: #9aa1ad !important; }
 html.dark footer span a { color: #6ea8ff !important; }
 html.dark footer strong a { color: #ff8b86 !important; }
+
+/* leaderboard deep links: month pages carry #YYYY-MM-DD anchors on each
+   .strip; land the visitor ON the strip (below the sticky nav) and flash it
+   briefly so they see where the link took them. */
+.strip { scroll-margin-top: 0.75rem; }
+.strip:target { animation: strip-land 2.2s ease-out 1; }
+@keyframes strip-land {
+  0%, 55% { box-shadow: 0 0 0 3px #f2b705; }
+  100% { box-shadow: 0 0 0 0 rgba(242, 183, 5, 0); }
+}
+html.dark .strip:target { animation-name: strip-land-dark; }
+@keyframes strip-land-dark {
+  0%, 55% { box-shadow: 0 0 0 3px #d29922; }
+  100% { box-shadow: 0 0 0 0 rgba(210, 153, 34, 0); }
+}
