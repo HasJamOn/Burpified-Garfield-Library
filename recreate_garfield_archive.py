@@ -940,7 +940,7 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
     <div>
       <span class="feature-badge">1v1 Comic Strip Duel &middot; Live Shared Elo</span>
       <h2>Burp vs. Burp Arena</h2>
-      <p>Two random burpified Garfield strips go head-to-head. Vote for the funnier cut, climb the Elo ladder, and sync your picks to the shared leaderboard.</p>
+      <p>Two random burpified Garfield strips go head-to-head. Vote for the funnier strip.</p>
     </div>
     <a class="feature-cta" href="burp.html">Play Burp vs. Burp &rarr;</a>
   </section>
