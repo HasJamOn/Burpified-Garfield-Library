@@ -798,6 +798,28 @@ function pendingOf(sb) {
       /byCount\("haha"\)/.test(page) && /byCount\("no"\)/.test(page));
     t("board rows link to month-page strip anchors",
       /boardRow/.test(page) && /\.html#' \+ d/.test(page) && /<div class="strip" id="/.test(monthSrc));
+    // The href must name the MONTH file (YYYY-MM.html), not the strip date:
+    // an earlier build emitted YYYY-MM-DD.html for every row -> 404 board.
+    // Lock the pattern, then resolve real dates against the filesystem.
+    t("board href builds YYYY/YYYY-MM.html#YYYY-MM-DD",
+      /d\.slice\(0, 4\) \+ "\/" \+ d\.slice\(0, 7\) \+ '\.html#'/.test(page));
+    {
+      const months = [];
+      for (const y of fs.readdirSync(path.join(ROOT, "archive")).filter((n) => /^\d{4}$/.test(n))) {
+        for (const f of fs.readdirSync(path.join(ROOT, "archive", y)).filter((n) => /^\d{4}-\d{2}\.html$/.test(n))) {
+          months.push(y + "/" + f.replace(".html", ""));
+        }
+      }
+      t("archive has month pages to link to", months.length > 500);
+      // every month page must carry anchors in the exact id the board uses
+      const spot = months.filter((_, i) => i % 97 === 0); // ~6 pages, cheap
+      t("month pages carry #YYYY-MM-DD anchors", spot.every((m) => {
+        const ym = m.split("/")[1];
+        const html = fs.readFileSync(path.join(ROOT, "archive", m + ".html"), "utf8");
+        const days = (html.match(/id="(\d{4}-\d{2}-\d{2})"/g) || []);
+        return days.length > 0 && days.every((a) => a.startsWith('id="' + ym + "-"));
+      }));
+    }
     t("migrate counts votes, not statements", /applied = applyGroups\.length/.test(wk));
     t("board/duel SQL selects haha+no columns",
       (wk.match(/SELECT id, strip_date, burp_haha, burp_no, burp_votes/g) || []).length >= 4);

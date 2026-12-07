@@ -416,7 +416,8 @@ TEMPLATE = r"""<!DOCTYPE html>
   }
   function boardRow(s, tail) {
     var d = /^\d{4}-\d{2}-\d{2}$/.test(s.date) ? s.date : "";
-    var label = d ? '<a href="' + s.date.slice(0, 4) + "/" + s.date + '.html#' + d + '">' + d + "</a>" : esc(String(s.date || ""));
+    // Month pages are named YYYY-MM.html; the anchor carries the full date.
+    var label = d ? '<a href="' + d.slice(0, 4) + "/" + d.slice(0, 7) + '.html#' + d + '">' + d + "</a>" : esc(String(s.date || ""));
     return "<li>" + label + " <span>&middot; " + tail + "</span></li>";
   }
   function burpTail(s) {
