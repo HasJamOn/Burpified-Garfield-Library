@@ -740,6 +740,7 @@ def site_footer(home_rel: str) -> str:
     <strong style="font-size: 1.05rem;"><a href="{home_rel}copyright.html" style="color: #b00;">Copyright &amp; Takedown</a></strong>
     <br><span style="color: #555; font-size: 0.85rem;">Garfield &copy; Jim Davis / Paws, Inc. Strips shown in altered/transformative form.</span>
     <span style="display: block; margin-top: 0.4rem; color: #555; font-size: 0.85rem;"><a href="{home_rel}copyright.html">Rights &amp; removal info</a> &middot; <a href="{home_rel}privacy.html">Privacy</a> &middot; <a href="{home_rel}index.html">Archive Index</a> &middot; <a href="{home_rel}burp.html">Burp vs. Burp</a> &middot; <a href="{home_rel}behind-the-burps.html">Behind the Burps</a></span>
+    <div id="vote-breakdown" class="vote-breakdown" data-vote-breakdown></div>
   </footer>"""
 
 
@@ -1043,6 +1044,7 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
   </main>
   {site_footer('')}
   <script src="../assets/js/voting-client.js" defer></script>
+  <script src="../assets/js/defer></script>
   <script>
 {HALL_SCRIPT}
 </script>
@@ -1131,6 +1133,7 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
 <!-- voting-sync -->
 <input type="text" id="burp-hp" name="website" value="" tabindex="-1" autocomplete="off" aria-hidden="true" style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0">
 <script src="../../assets/js/voting-client.js" defer></script>
+<script src="../../assets/js/defer></script>
 </body>
 </html>
 """

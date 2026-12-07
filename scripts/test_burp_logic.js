@@ -62,6 +62,8 @@ function makeSandbox(opts) {
     },
     addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
   };
+  // footer slot for the Vote Breakdown Bar (vote-breakdown.js renders into it)
+  if (opts.container) document._els["vote-breakdown"] = opts.container;
   if (opts.honeypot) {
     if (opts.honeypot.id) document._els["burp-hp"] = { value: opts.honeypot.id };
     else document._els["__hp_named"] = { value: opts.honeypot.named };
@@ -84,12 +86,16 @@ function makeSandbox(opts) {
     fetch: fetchStub,
     addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
     setInterval: () => 0,
+    // dispatchEvent + CustomEvent so tests can drive the vote events that
+    // voting-client emits and vote-breakdown.js listens for.
+    dispatchEvent(ev) { (listeners[ev && ev.type] || []).forEach((fn) => fn(ev)); return true; },
     setTimeout: (fn) => { fn(); return 0; },
     Storage,
   };
   win.window = win;
   win.document = document;
   win.Storage = Storage;
+  win.CustomEvent = function (type, opts) { return { type: type, detail: (opts && opts.detail) || {} }; };
 
   vm.runInNewContext(clientSrc, win, { filename: "voting-client.js" });
   return { win, document, store, calls, listeners };
@@ -856,6 +862,138 @@ function pendingOf(sb) {
     const dp = sqlSeen.filter((s) => /WHERE id IN \(\?, \?\)|WHERE id IN \(1, 2\)/.test(s));
     t("handler SQL: duel-pair selects burp_haha+burp_no",
       dp.length >= 2 && dp.every((s) => /burp_haha/.test(s) && /burp_no/.test(s)));
+  }
+
+  // ------------------------------------------------ vote events carry context
+  // vote-breakdown.js optimistically re-buckets a strip from the burp:voted
+  // payload, so the detail must carry the strip date and the server's counts.
+  {
+    const sb = makeSandbox({ fetch: () => ({ status: 200, data: { ok: true, strip: { date: "2000-11-19", haha: 3, no: 1 } } }) });
+    const seen = [];
+    sb.win.addEventListener("burp:voted", (e) => seen.push(e.detail));
+    await sb.win.BurpSync.voteBurp("2000-11-19", "haha");
+    t("burp:voted detail carries date + server counts",
+      seen.length === 1 && seen[0].date === "2000-11-19" && seen[0].haha === 3 && seen[0].no === 1 && seen[0].choice === "haha");
+  }
+  {
+    // A confirmed matchup vote moves Elo, not the burp tallies, but the
+    // breakdown bar still re-syncs: the client must announce it.
+    const sb = makeSandbox({ fetch: () => ({ status: 200, data: { ok: true } }) });
+    const seen = [];
+    sb.win.addEventListener("burpsync:duel-voted", (e) => seen.push(e.detail));
+    await sb.win.BurpSync.duel({ id: 7, date: "1982-06-12" }, { id: 9, date: "2001-03-05" }, "tok");
+    t("confirmed duel emits burpsync:duel-voted", seen.length === 1 && seen[0].winner === "1982-06-12");
+  }
+  {
+    const sb = makeSandbox({ fetch: () => ({ status: 200, data: { ok: true, duplicate: true, message: "already" } }) });
+    const seen = [];
+    sb.win.addEventListener("burpsync:duel-voted", (e) => seen.push(e.detail));
+    await sb.win.BurpSync.duel({ id: 7, date: "1982-06-12" }, { id: 9, date: "2001-03-05" }, "tok");
+    t("duplicate duel does not announce a vote", seen.length === 0);
+  }
+
+  // ------------------------------------------------ footer Vote Breakdown Bar
+  // vote-breakdown.js boots on DOMContentLoaded (here: readyState "complete",
+  // so immediately), fetches /stats once, and repaints on the vote events.
+  function makeVBSandbox(opts) {
+    const sb = makeSandbox(opts);
+    const vbSrc = fs.readFileSync(path.join(ROOT, "assets", "js", "vote-breakdown.js"), "utf8");
+    vm.runInNewContext(vbSrc, sb.win, { filename: "vote-breakdown.js" });
+    return sb;
+  }
+  function vbContainer() { return { innerHTML: "", attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } }; }
+  function statsCalls(sb) { return sb.calls.filter((c) => /\/stats$/.test(c.url)); }
+  {
+    const c = vbContainer();
+    const sb = makeVBSandbox({ container: c, fetch: (rec) => (/\/stats$/.test(rec.url)
+      ? { status: 200, data: { ok: true, breakdown: { total: 100, haha_wins: 10, no_wins: 5, unvoted: 83, tied: 2 } } }
+      : { status: 200, data: { ok: true } }) });
+    await tick();
+    t("bar renders segments + legend from /stats",
+      /vb-haha/.test(c.innerHTML) && /vb-no/.test(c.innerHTML) && /vb-none/.test(c.innerHTML) &&
+      /More Hahas <strong>10<\/strong> \(10\.0%\)/.test(c.innerHTML) && /Unvoted <strong>83<\/strong>/.test(c.innerHTML));
+    t("tied strips reported so segments + tied = total", /2 tied/.test(c.innerHTML));
+    t("bar fetched exactly once at boot", statsCalls(sb).length === 1);
+  }
+  {
+    // Optimistic re-bucket: a Haha vote on a never-voted strip moves one strip
+    // from "unvoted" to "more Hahas" before the server re-sync lands.
+    // Two-phase sandbox: first /stats succeeds, later ones reject so the
+    // optimistic repaint is what remains on screen.
+    const c = vbContainer();
+    let n = 0;
+    const sb = makeVBSandbox({ container: c, fetch: (rec) => (/\/stats$/.test(rec.url) && ++n === 1
+      ? { status: 200, data: { ok: true, breakdown: { total: 100, haha_wins: 0, no_wins: 0, unvoted: 99, tied: 1 } } }
+      : "REJECT") });
+    await tick();
+    sb.win.dispatchEvent(new sb.win.CustomEvent("burp:voted", { detail: { date: "2000-11-19", choice: "haha", haha: 1, no: 0, duplicate: false } }));
+    await tick();
+    t("optimistic re-bucket: unvoted strip moves to more-Hahas",
+      /More Hahas <strong>1<\/strong>/.test(c.innerHTML) && /Unvoted <strong>98<\/strong>/.test(c.innerHTML));
+  }
+  {
+    const c = vbContainer();
+    const sb = makeVBSandbox({ container: c, fetch: () => "REJECT" });
+    await tick();
+    t("unreachable backend degrades to a muted note", /unavailable right now/.test(c.innerHTML));
+  }
+  {
+    const c = vbContainer();
+    makeVBSandbox({ container: c, fetch: (rec) => (/\/stats$/.test(rec.url)
+      ? { status: 200, data: { ok: true, breakdown: { total: 0, haha_wins: 0, no_wins: 0, unvoted: 0, tied: 0 } } }
+      : { status: 200, data: { ok: true } }) });
+    await tick();
+    t("empty dataset renders an explicit empty state", /no strips counted yet/.test(c.innerHTML));
+  }
+  {
+    // duel votes re-sync the bar (shared counters may have moved elsewhere)
+    const c = vbContainer();
+    const sb = makeVBSandbox({ container: c, fetch: (rec) => (/\/stats$/.test(rec.url)
+      ? { status: 200, data: { ok: true, breakdown: { total: 10, haha_wins: 1, no_wins: 1, unvoted: 7, tied: 1 } } }
+      : { status: 200, data: { ok: true } }) });
+    await tick();
+    sb.win.dispatchEvent(new sb.win.CustomEvent("burpsync:duel-voted", { detail: { winner: "1982-06-12" } }));
+    await tick();
+    t("duel vote triggers a /stats re-sync", statsCalls(sb).length >= 2);
+  }
+
+  // ------------------------------------------------ /stats backend
+  {
+    const wkSrc = fs.readFileSync(path.join(ROOT, "worker", "src", "index.js"), "utf8");
+    t("worker routes GET /stats", /path === "\/stats" && request\.method === "GET"/.test(wkSrc));
+    t("worker /stats never browser-caches (no-store)", /"cache-control": "no-store"/.test(wkSrc));
+    const schema = fs.readFileSync(path.join(ROOT, "worker", "schema.sql"), "utf8");
+    t("schema keeps breakdown counters in triggers",
+      /CREATE TRIGGER IF NOT EXISTS burp_breakdown_ins/.test(schema) &&
+      /AFTER UPDATE OF burp_haha, burp_no/.test(schema) &&
+      /CREATE TRIGGER IF NOT EXISTS burp_breakdown_del/.test(schema));
+    t("schema backfills the singleton row once",
+      /INSERT OR IGNORE INTO vote_breakdown/.test(schema) && /FROM strips/.test(schema));
+
+    const tmp = path.join(os.tmpdir(), "wk_stats_" + Date.now() + ".mjs");
+    fs.copyFileSync(path.join(ROOT, "worker", "src", "index.js"), tmp);
+    const W = await import(pathToFileURL(tmp).href);
+    const row = { id: 1, haha_wins: 12, no_wins: 3, unvoted: 17680, tied: 4, total: 17699, updated_at: 5 };
+    // fresh database: first SELECT finds nothing -> self-heal creates+backfills
+    let first = true;
+    const sqlSeen = [];
+    const mkStmt = (responder) => { const s = { all: responder, first: async () => null, run: async () => ({}) }; s.bind = () => s; return s; };
+    const envHeal = { DB: { prepare: (sql) => { sqlSeen.push(sql); return mkStmt(async () => ({ results: first ? (first = false, []) : [row] })); } } };
+    const resHeal = await W.handleStats(envHeal);
+    const healed = await resHeal.json();
+    t("handleStats self-heals a missing table/row",
+      healed.ok === true && healed.breakdown.haha_wins === 12 &&
+      sqlSeen.some((s) => /CREATE TABLE IF NOT EXISTS vote_breakdown/.test(s)) &&
+      sqlSeen.some((s) => /INSERT OR IGNORE INTO vote_breakdown/.test(s)));
+    t("handleStats answer is never browser-cached", resHeal.headers.get("cache-control") === "no-store");
+    const sqlSeen2 = [];
+    const env = { DB: { prepare: (sql) => { sqlSeen2.push(sql); return mkStmt(async () => ({ results: [row] })); } } };
+    const res = await W.handleStats(env);
+    const body = await res.json();
+    t("handleStats returns the breakdown row",
+      body.ok === true && body.breakdown.total === 17699 && body.breakdown.tied === 4);
+    t("handleStats is a single-row read (no full scan)",
+      sqlSeen2.length === 1 && /FROM vote_breakdown/.test(sqlSeen2[0]) && !/FROM strips/.test(sqlSeen2[0]));
   }
 
   console.log(`voting client tests: ${pass} passed, ${fail} failed`);

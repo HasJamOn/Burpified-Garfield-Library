@@ -7,7 +7,8 @@
  *   GET  /votes/:id          id = integer 1..TOTAL_STRIPS or "YYYY-MM-DD"
  *   GET  /month/:YYYY-MM     every strip of that month + tallies (edge-cached 60s)
  *   GET  /duel-pair          two random strips + current ratings (2 row reads)
- *   GET  /leaderboard?type=burp|elo   top 50, edge-cached 60s
+ *   GET  /leaderboard?type=burp|elo|haha|no   top 50, edge-cached 60s
+ *   GET  /stats              Vote Breakdown Bar counters (1-row read, no-store)
  *   POST /vote               {strip_id|date, choice:"haha"|"no", website, anon_id?}
  *   POST /duel               {winner_id|winner_date, loser_id|loser_date, duel_token, website, anon_id?}
  *   POST /voted              {anon_id, ids:[...]}  -> which ids this user already voted on
@@ -565,6 +566,25 @@ async function applyDuel(env, request, body, wRes, lRes, nowSec, duelJti) {
           env
         );
       }
+      // Partial commit: a D1 batch only rolls back on ERROR, and a statement
+      // matching 0 rows is NOT an error - so when one side's CAS hit while the
+      // other's missed (a concurrent duel touched exactly that strip between
+      // our SELECT and this batch), the hit side's wins/elo write is already
+      // committed. Revert it here, guarded by the exact values we just wrote,
+      // so the retry below cannot count that side twice for the same vote.
+      // If the revert itself misses (a third duel landed in between) we fall
+      // through to the retry, which recomputes from the freshest ratings.
+      if (d1Changes(duelRes[0]) !== 0) {
+        try {
+          await env.DB.prepare("UPDATE strips SET elo = ?, wins = wins - 1 WHERE id = ? AND elo = ? AND wins = ?")
+            .bind(ra, winner.id, newW, winner.wins + 1).run();
+        } catch (e) { /* best effort - never mask the original collision */ }
+      } else if (d1Changes(duelRes[1]) !== 0) {
+        try {
+          await env.DB.prepare("UPDATE strips SET elo = ?, losses = losses - 1 WHERE id = ? AND elo = ? AND losses = ?")
+            .bind(rb, loser.id, newL, loser.losses + 1).run();
+        } catch (e) { /* best effort - never mask the original collision */ }
+      }
       if (attempt >= CAS_MAX_ATTEMPTS) {
         return json(
           { ok: false, code: "CONFLICT_ELO", message: "Another duel vote for this strip landed first — load a fresh bout." },
@@ -605,6 +625,11 @@ async function handleMigrate(request, env) {
   const nowSec = Math.floor(Date.now() / 1000);
   const stmts = [];
   const rejected = [];
+  // Parallel arrays mapping each claim statement back to its item: `claimed`
+  // (the batch results) is indexed by POSITION IN stmts, which diverges from
+  // the item index as soon as one item is rejected - see the apply loop below.
+  const stmtItem = [];
+  const stmtKeys = [];
   // Strip ids resolved in phase 1, reused in phase 2: re-resolving there
   // doubled the D1 row reads for every imported vote.
   const resolvedAt = [];
@@ -635,6 +660,8 @@ async function handleMigrate(request, env) {
       env.DB.prepare("INSERT OR IGNORE INTO migrated_votes (anon_id, item_key, strip_id, created_at) VALUES (?, ?, ?, ?)")
         .bind(anonId, itemKey, null, nowSec)
     );
+    stmtItem.push(i);
+    stmtKeys.push(itemKey);
     accepted++;
   }
 
@@ -648,9 +675,17 @@ async function handleMigrate(request, env) {
     // `imported` counts imported VOTES, not SQL statements (a duel is one
     // vote but two statements).
     const applyGroups = [];
-    for (let i = 0; i < body.items.length; i++) {
+    const claimedKeys = [];
+    // Iterate over CLAIM STATEMENTS, not item indices: a rejected item pushes
+    // no statement, so item index i and claimed[i] point at different votes -
+    // the old loop silently skipped every claim after the first rejection and
+    // those votes were lost permanently (the migrated_votes row was already
+    // committed, so a re-import could never re-claim it either).
+    for (let s = 0; s < stmtItem.length; s++) {
+      const i = stmtItem[s];
       const it = body.items[i];
-      if (!claimed[i] || !claimed[i].meta || claimed[i].meta.changes !== 1) continue;
+      if (!claimed[s] || !claimed[s].meta || claimed[s].meta.changes !== 1) continue;
+      claimedKeys.push(stmtKeys[s]);
       const res = resolvedAt[i];
       if (!res) continue;
       if (it.kind === "burp") {
@@ -670,7 +705,24 @@ async function handleMigrate(request, env) {
     for (const g of applyGroups) applyStmts.push(...g);
     let applied = 0;
     if (applyStmts.length) {
-      await env.DB.batch(applyStmts);
+      try {
+        await env.DB.batch(applyStmts);
+      } catch (err) {
+        if (isQuotaError(err)) {
+          // Phase 1 already committed the item-key claims. If the apply batch
+          // dies on quota, those votes are claimed but never counted - and a
+          // retry re-import can't re-claim them (INSERT OR IGNORE). Release
+          // exactly the claims made here so the client's next /migrate can
+          // import them again after the quota reset.
+          try {
+            await env.DB.prepare(
+              "DELETE FROM migrated_votes WHERE anon_id = ? AND item_key IN (" + claimedKeys.map(() => "?").join(",") + ")"
+            ).bind(anonId, ...claimedKeys).run();
+          } catch (e) { /* best effort - the client retries either way */ }
+          return quotaResponse(env, err);
+        }
+        throw err;
+      }
       applied = applyGroups.length;
     }
     return json({ ok: true, imported: applied, rejected: rejected.length }, 200, env);
@@ -730,7 +782,9 @@ async function handleVotes(env, idRaw) {
 
 async function handleLeaderboard(request, env, url) {
   const type = (url.searchParams.get("type") || "burp").toLowerCase();
-  if (type !== "burp" && type !== "elo") return badRequest('type must be "burp" or "elo"', env);
+  if (type !== "burp" && type !== "elo" && type !== "haha" && type !== "no") {
+    return badRequest('type must be "burp", "elo", "haha" or "no"', env);
+  }
 
   const cache = caches.default;
   const cacheKey = new Request(url.toString(), { cf: { cacheTtl: 60 } });
@@ -749,9 +803,23 @@ async function handleLeaderboard(request, env, url) {
   // burp_haha/burp_no MUST be selected: stripView renames them to haha/no and
   // a missing column serializes as an omitted key, which the page renders as
   // "0 Haha / 0 No" for every row.
-  const sql = type === "elo"
-    ? "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips WHERE wins + losses > 0 ORDER BY elo DESC, wins DESC, strip_date ASC LIMIT 50"
-    : "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips WHERE burp_votes > 0 ORDER BY burp_votes DESC, strip_date ASC LIMIT 50";
+  // haha/no boards order by their OWN counter, not by total votes: deriving
+  // "most Hahas" from the top-50-by-votes board (the old client behaviour)
+  // drops unanimous strips that sit below the vote cutoff (e.g. 25 Haha/0 No
+  // missing while 50 mixed-vote strips outrank it on total votes). The WHERE
+  // still uses burp_votes (haha > 0 implies votes > 0) so idx_strips_burp_votes
+  // narrows the matched set to voted strips; the ORDER BY sort then only runs
+  // over that small subset - there is no index on burp_haha/burp_no and none
+  // is needed at this scale.
+  const SELECT_COLS = "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips";
+  const sql =
+    type === "elo"
+      ? SELECT_COLS + " WHERE wins + losses > 0 ORDER BY elo DESC, wins DESC, strip_date ASC LIMIT 50"
+      : type === "haha"
+        ? SELECT_COLS + " WHERE burp_votes > 0 ORDER BY burp_haha DESC, strip_date ASC LIMIT 50"
+        : type === "no"
+          ? SELECT_COLS + " WHERE burp_votes > 0 ORDER BY burp_no DESC, strip_date ASC LIMIT 50"
+          : SELECT_COLS + " WHERE burp_votes > 0 ORDER BY burp_votes DESC, strip_date ASC LIMIT 50";
   try {
     const { results } = await env.DB.prepare(sql).all();
     const body = JSON.stringify({ ok: true, type, board: results.map(stripView) });
@@ -886,6 +954,54 @@ async function handleHealth(env) {
   );
 }
 
+// GET /stats -> the footer Vote Breakdown Bar counters.
+// Single-row read from vote_breakdown, a singleton row maintained by SQLite
+// triggers (schema.sql) on every strips insert/update/delete. That keeps this
+// endpoint at one row read instead of a 17,699-row scan on every page load -
+// the D1 free tier charges rows READ, so a live aggregate would burn the
+// daily budget in a few hundred visits. No edge cache and cache-control:
+// no-store on purpose: clients re-fetch right after votes and must see server
+// truth, and one row is cheaper than any cache plumbing.
+// Defensive self-heal: if schema.sql was skipped (table or row missing),
+// create + backfill from strips in one full scan - rare, one-time, and the
+// endpoint stays honest either way.
+async function handleStats(env) {
+  const SELECT_ROW =
+    "SELECT id, haha_wins, no_wins, unvoted, tied, total, updated_at FROM vote_breakdown WHERE id = 1";
+  try {
+    let { results } = await env.DB.prepare(SELECT_ROW).all();
+    if (!results.length) {
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS vote_breakdown (" +
+          "id INTEGER PRIMARY KEY CHECK (id = 1)," +
+          "haha_wins INTEGER NOT NULL DEFAULT 0," +
+          "no_wins INTEGER NOT NULL DEFAULT 0," +
+          "unvoted INTEGER NOT NULL DEFAULT 0," +
+          "tied INTEGER NOT NULL DEFAULT 0," +
+          "total INTEGER NOT NULL DEFAULT 0," +
+          "updated_at INTEGER NOT NULL DEFAULT 0)"
+      ).run();
+      await env.DB.prepare(
+        "INSERT OR IGNORE INTO vote_breakdown (id, haha_wins, no_wins, unvoted, tied, total, updated_at) " +
+          "SELECT 1," +
+          " COALESCE(SUM(CASE WHEN burp_haha > burp_no THEN 1 ELSE 0 END), 0)," +
+          " COALESCE(SUM(CASE WHEN burp_no > burp_haha THEN 1 ELSE 0 END), 0)," +
+          " COALESCE(SUM(CASE WHEN burp_haha = 0 AND burp_no = 0 THEN 1 ELSE 0 END), 0)," +
+          " COALESCE(SUM(CASE WHEN burp_haha = burp_no AND burp_haha > 0 THEN 1 ELSE 0 END), 0)," +
+          " COUNT(*), strftime('%s','now') FROM strips"
+      ).run();
+      ({ results } = await env.DB.prepare(SELECT_ROW).all());
+    }
+    const b = results[0] || { haha_wins: 0, no_wins: 0, unvoted: 0, tied: 0, total: 0, updated_at: 0 };
+    return json({ ok: true, breakdown: b }, 200, env, { "cache-control": "no-store" });
+  } catch (err) {
+    if (isQuotaError(err)) {
+      return quotaResponse(env, err, "The shared service hit its daily row limit. Vote stats refresh after 00:00 UTC.");
+    }
+    throw err;
+  }
+}
+
 // ---------------------------------------------------------------- router
 
 export default {
@@ -917,6 +1033,9 @@ export default {
       if (path === "/leaderboard" && request.method === "GET") {
         return await handleLeaderboard(request, env, url);
       }
+      if (path === "/stats" && request.method === "GET") {
+        return await handleStats(env);
+      }
       if (path.startsWith("/votes/") && request.method === "GET") {
         return await handleVotes(env, decodeURIComponent(path.slice("/votes/".length)));
       }
@@ -947,4 +1066,4 @@ export default {
 
 // Named exports for the unit tests in scripts/test_burp_logic.js (the Workers
 // runtime ignores them; the default export is the entrypoint).
-export { resolveCorsOrigin, signDuelToken, verifyDuelToken, sha256Hex, isQuotaError, handleHealth, applyDuel, handleLeaderboard, handleDuelPair };
+export { resolveCorsOrigin, signDuelToken, verifyDuelToken, sha256Hex, isQuotaError, handleHealth, applyDuel, handleLeaderboard, handleDuelPair, handleStats };

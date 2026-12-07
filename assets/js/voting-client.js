@@ -431,6 +431,11 @@
   // from the server's answer immediately, and pages refresh their boards on
   // the "burp:voted" event.
   var KEY_VOTED = "doesItBurp.voted.v1";
+  // Dates voted through THIS page session. The month snapshot fetch can
+  // resolve after a vote's server reply has already painted fresher counts;
+  // repainting those widgets from the stale snapshot would visually undo the
+  // vote, so the month repaint skips any date voted this session.
+  var sessionVoted = {};
 
   var WIDGET_CSS = [
     ".burp{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem;margin-top:.55rem;font-size:.95rem;}",
@@ -530,6 +535,7 @@
       var d = (r && r.data) || {};
       if (r.status === 200 && d.ok && !d.duplicate) {
         vm[date] = choice; writeJSON(KEY_VOTED, vm);
+        sessionVoted[date] = true;
         var c = countsOf(d.strip);
         // If this Worker build omits the counts, ask for them rather than
         // painting a wrong zero over a counted vote.
@@ -537,25 +543,26 @@
           ? Promise.resolve(c)
           : fetchStripCounts(date).then(function (c2) { return c2.haha !== null ? c2 : c; });
         return chain.then(function (cc) {
-          var res = { ok: true, haha: cc.haha, no: cc.no, choice: choice };
+          var res = { ok: true, date: date, haha: cc.haha, no: cc.no, choice: choice };
           emit("burp:voted", res);
           return res;
         });
       }
       if (r.status === 200 && d.ok && d.duplicate) {
         vm[date] = "server"; writeJSON(KEY_VOTED, vm);
+        sessionVoted[date] = true;
         // The page showed nothing yet (server-first), so pull the Worker's
         // real counts back onto the widget instead of guessing.
         return fetch(API + "/votes/" + encodeURIComponent(date), { headers: { accept: "application/json" } })
           .then(function (res) { return res.json().catch(function () { return {}; }); })
           .then(function (vd) {
             var c = countsOf(vd && vd.strip);
-            var res = { ok: true, duplicate: true, haha: c.haha, no: c.no, choice: null };
+            var res = { ok: true, duplicate: true, date: date, haha: c.haha, no: c.no, choice: null };
             emit("burp:voted", res);
             return res;
           })
           .catch(function () {
-            var res = { ok: true, duplicate: true, haha: null, no: null, choice: null };
+            var res = { ok: true, duplicate: true, date: date, haha: null, no: null, choice: null };
             emit("burp:voted", res);
             return res;
           });
@@ -577,6 +584,7 @@
       st[date] = choice === "haha" ? [cur[0] + 1, cur[1]] : [cur[0], cur[1] + 1];
       writeJSON(KEY_DOESITBURP, st); // watcher queues the delta for retry
       var vm2 = votedMap(); vm2[date] = choice; writeJSON(KEY_VOTED, vm2);
+      sessionVoted[date] = true;
       emit("burp:queued", { date: date, choice: choice });
       return Promise.reject({ queued: true, haha: st[date][0], no: st[date][1], choice: choice });
     });
@@ -606,6 +614,9 @@
       d.strips.forEach(function (s) {
         var el = document.querySelector('.burp[data-id="' + s.date + '"]');
         if (!el) return;
+        // Skip dates voted this session: their widget already shows the
+        // server's fresh post-vote counts, and this snapshot predates them.
+        if (sessionVoted[s.date]) return;
         paintBurp(el, s.haha || 0, s.no || 0, myChoiceOf(vmx[s.date]), vmx[s.date] === "server" ? "You already voted for this strip." : null);
       });
     }).catch(function () {});
@@ -709,7 +720,16 @@
       if (loser && typeof loser === "object") {
         body.loser_id = loser.id; body.loser_date = loser.date;
       } else { body.loser_date = loser; }
-      return post("/duel", body);
+      // Matchup votes move Elo, not the burp tallies, but the footer Vote
+      // Breakdown Bar still re-syncs on every confirmed bout so the shared
+      // counters stay true for everyone (other visitors' votes included).
+      return post("/duel", body).then(function (r) {
+        var d = (r && r.data) || {};
+        if (r.status === 200 && d.ok && !d.duplicate) {
+          emit("burpsync:duel-voted", { winner: body.winner_date || "", loser: body.loser_date || "" });
+        }
+        return r;
+      });
     },
   };
 })();
