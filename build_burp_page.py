@@ -175,11 +175,8 @@ TEMPLATE = r"""<!DOCTYPE html>
   </main>
 
   <footer>
-    Garfield &copy; Jim Davis / Paws, Inc. Strips shown in altered/transformative form.
-    <a href="copyright.html">Rights &amp; removal info</a> &middot;
-    <a href="privacy.html">Privacy</a> &middot;
-    <a href="index.html">Archive Index</a> &middot;
-    <a href="behind-the-burps.html">Behind the Burps</a>
+    <span style="display: block;">Garfield &copy; Jim Davis / Paws, Inc. Strips shown in altered/transformative form.</span>
+    <span style="display: block; margin-top: 0.4rem;"><a href="copyright.html">Rights &amp; removal info</a> &middot; <a href="privacy.html">Privacy</a> &middot; <a href="index.html">Archive Index</a> &middot; <a href="behind-the-burps.html">Behind the Burps</a></span>
   </footer>
 
   <div class="lightbox" id="lightbox"><img id="lbimg" alt=""><div class="hint">click image: fit / 100% &middot; click outside or Esc: close</div></div>

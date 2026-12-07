@@ -738,7 +738,8 @@ def site_footer(home_rel: str) -> str:
     """Prominent footer with Copyright & Takedown link (home_rel: path prefix to site root)."""
     return f"""<footer style="margin-top: 3rem; padding: 1.25rem 1rem; border-top: 3px solid #b00; background: #fff; text-align: center;">
     <strong style="font-size: 1.05rem;"><a href="{home_rel}copyright.html" style="color: #b00;">Copyright &amp; Takedown</a></strong>
-    <br><span style="color: #555; font-size: 0.85rem;">Garfield &copy; Jim Davis / Paws, Inc. Strips shown in altered/transformative form. <a href="{home_rel}copyright.html">Rights &amp; removal info</a> &middot; <a href="{home_rel}privacy.html">Privacy</a> &middot; <a href="{home_rel}index.html">Archive Index</a> &middot; <a href="{home_rel}burp.html">Burp vs. Burp</a> &middot; <a href="{home_rel}behind-the-burps.html">Behind the Burps</a></span>
+    <br><span style="color: #555; font-size: 0.85rem;">Garfield &copy; Jim Davis / Paws, Inc. Strips shown in altered/transformative form.</span>
+    <span style="display: block; margin-top: 0.4rem; color: #555; font-size: 0.85rem;"><a href="{home_rel}copyright.html">Rights &amp; removal info</a> &middot; <a href="{home_rel}privacy.html">Privacy</a> &middot; <a href="{home_rel}index.html">Archive Index</a> &middot; <a href="{home_rel}burp.html">Burp vs. Burp</a> &middot; <a href="{home_rel}behind-the-burps.html">Behind the Burps</a></span>
   </footer>"""
 
 
