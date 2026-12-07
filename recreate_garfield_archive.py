@@ -639,6 +639,78 @@ SITE_HEADER_CSS = """
 """.strip("\n")
 
 
+# Hall of Burp (archive index): compact live leaderboards fed by the shared
+# Worker tally via assets/js/voting-client.js. Kept as plain (non-f-string)
+# constants so the JS/CSS braces need no doubling, and interpolated into the
+# index template below. Dark-mode overrides live in assets/css/theme.css.
+HALL_CSS = """
+    .hall { margin-top: 1.8rem; }
+    .hall-note { color: #555; font-size: 0.92rem; margin: 0 0 0.8rem; }
+    .hall-boards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.9rem; }
+    .hall-board { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 0.9rem 1rem; }
+    .hall-board h3 { margin: 0 0 0.5rem; font-size: 0.85rem; letter-spacing: 0.05em; text-transform: uppercase; color: #b00; }
+    .hall-board ol { margin: 0; padding-left: 1.3rem; font-size: 0.92rem; line-height: 1.75; }
+    .hall-board li span { color: #777; }
+""".strip("\n")
+
+HALL_SCRIPT = r"""
+// Hall of Burp: compact top-5 leaderboards on the archive index, fed by the
+// shared Worker tally (assets/js/voting-client.js). Entries link to the
+// strip's month page anchor (YYYY/YYYY-MM.html#YYYY-MM-DD), same deep-link
+// pattern as the full boards on burp.html. Error/unavailable states render
+// a visible message - never a silently empty list.
+(function () {
+  function $(id) { return document.getElementById(id); }
+  function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+  function row(s, tail) {
+    var d = /^\d{4}-\d{2}-\d{2}$/.test(s.date) ? s.date : "";
+    var label = d ? '<a href="' + d.slice(0, 4) + "/" + d.slice(0, 7) + '.html#' + d + '">' + d + "</a>" : esc(String(s.date || ""));
+    return "<li>" + label + " <span>&middot; " + tail + "</span></li>";
+  }
+  function rowsOf(d) {
+    if (!d || !d.ok) return null;
+    var b = d.board || d.rows || d.items;
+    return Array.isArray(b) ? b : null;
+  }
+  function render(id, rows, emptyMsg, fmt) {
+    var el = $(id);
+    if (!el) return;
+    if (rows === null) { el.innerHTML = "<li>unavailable right now &mdash; try reloading.</li>"; return; }
+    if (!rows.length) { el.innerHTML = "<li>" + emptyMsg + "</li>"; return; }
+    el.innerHTML = rows.slice(0, 5).map(fmt).join("");
+  }
+  function byCount(field) {
+    return function (a, b) {
+      var c = (b[field] || 0) - (a[field] || 0);
+      return c !== 0 ? c : String(a.date).localeCompare(String(b.date));
+    };
+  }
+  function tail(s) { return "Haha " + (s.haha || 0) + " &middot; No " + (s.no || 0); }
+  function load() {
+    if (!window.BurpSync || !BurpSync.leaderboard) {
+      render("hallHaha", null); render("hallNo", null); render("hallElo", null);
+      return;
+    }
+    BurpSync.leaderboard("burp").then(function (d) {
+      var rows = rowsOf(d);
+      if (rows === null) { render("hallHaha", null); render("hallNo", null); return; }
+      var hahas = rows.filter(function (s) { return (s.haha || 0) > 0; }).sort(byCount("haha"));
+      var nos = rows.filter(function (s) { return (s.no || 0) > 0; }).sort(byCount("no"));
+      render("hallHaha", hahas, "no Hahas yet &mdash; cast the first vote!", function (s) { return row(s, tail(s)); });
+      render("hallNo", nos, "no Nos yet &mdash; cast the first vote!", function (s) { return row(s, tail(s)); });
+    }).catch(function () { render("hallHaha", null); render("hallNo", null); });
+    BurpSync.leaderboard("elo").then(function (d) {
+      render("hallElo", rowsOf(d), "no duels yet", function (s) {
+        return row(s, s.elo + " Elo (" + (s.wins || 0) + "&ndash;" + (s.losses || 0) + ")");
+      });
+    }).catch(function () { render("hallElo", null); });
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", load);
+  else load();
+})();
+""".strip("\n")
+
+
 def site_header(home_rel: str, active: str = "") -> str:
     """Shared top navigation header highlighting Burp vs. Burp across all pages."""
     def cls(name: str, extra: str = "") -> str:
@@ -929,6 +1001,7 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
     .years a {{ padding: 0.25rem 0.55rem; background: #fff; border: 1px solid #ccc; text-decoration: none; color: #0645ad; border-radius: 3px; }}
     .years a:hover {{ background: #eef4ff; border-color: #9dc0f0; }}
     .years .empty {{ padding: 0.25rem 0.55rem; color: #aaa; border: 1px solid #eee; border-radius: 3px; }}
+{HALL_CSS}
   </style>
 </head>
 <body>
@@ -948,8 +1021,30 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
   <div class="years">
     {' '.join(year_links)}
   </div>
+  <section class="hall" aria-label="Hall of Burp">
+    <h2 class="section-title">Hall of Burp</h2>
+    <p class="hall-note">Live standings from the shared vote tally &mdash; <a href="burp.html">full boards on Burp vs. Burp &rarr;</a></p>
+    <div class="hall-boards">
+      <div class="hall-board">
+        <h3>Most Hahas</h3>
+        <ol id="hallHaha"><li>loading&hellip;</li></ol>
+      </div>
+      <div class="hall-board">
+        <h3>Most Nos</h3>
+        <ol id="hallNo"><li>loading&hellip;</li></ol>
+      </div>
+      <div class="hall-board">
+        <h3>Top Elo</h3>
+        <ol id="hallElo"><li>loading&hellip;</li></ol>
+      </div>
+    </div>
+  </section>
   </main>
   {site_footer('')}
+  <script src="../assets/js/voting-client.js" defer></script>
+  <script>
+{HALL_SCRIPT}
+</script>
 </body>
 </html>
 """

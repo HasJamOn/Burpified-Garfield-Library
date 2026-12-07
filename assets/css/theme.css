@@ -47,6 +47,10 @@ html.dark .feature-badge { color: #8ab4f8; background: #1e2c42; }
 html.dark .years a { background: #1f232b; border-color: #3a3f4a; color: #6ea8ff; }
 html.dark .years a:hover { background: #2a2f39; border-color: #388bfd; }
 html.dark .years .empty { color: #6b7280; border-color: #3a3f4a; }
+html.dark .hall-note { color: #9aa1ad; }
+html.dark .hall-board { background: #1f232b; border-color: #3a3f4a; }
+html.dark .hall-board h3 { color: #ff8b86; }
+html.dark .hall-board li span { color: #9aa1ad; }
 
 /* month pages */
 html.dark .month-nav { background: #1f232b; border-color: #3a3f4a; }
