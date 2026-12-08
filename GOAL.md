@@ -468,3 +468,37 @@ refactor changed no page output — pure structure.
     CI's compile step now globs root `*.py`.
 - Verification gates run for both steps: `py_compile` (all), `build_burp_page.py`
   no-op, full `--rebuild-index` drift guard (zero diff), legacy import check.
+
+## Decision log — image-pipeline test suite (2026-12-08, audit candidate #3)
+
+`scripts/test_panel_fit.py` (52 checks, plain python, no pytest — same
+contract as the node suites: prints "N passed, M failed", exits non-zero on
+failure) covers the panel pipeline with **synthetic fixtures only**: every
+image is generated in-memory or in a temp dir. Licensing rule recorded here:
+never commit real strip art or derived crops as test fixtures.
+
+Coverage:
+- `png_dimensions`: IHDR read; non-PNG / truncated / missing → None;
+- `find_white_gutters`: x and y spans; all-white → [];
+- `_content_bbox`: 2px-padded content box; all-white master → full canvas;
+- `_snap_top_to_divider`: snaps to divider+1; the text-awareness guard keeps
+  credit lines; no-dark-row and top<=0 passthrough;
+- `detect_last_panel_bbox`: synthetic 3-panel daily → exact last-third box
+  (600,3,900,297);
+- `detect_last_panel_box_borders`: synthetic bordered daily → exact
+  border-anchored box (602,0,900,300); borderless strip → None (caller
+  falls back to the gutter method);
+- `extract_date`: dashed / underscore / missing / out-of-range years;
+- `fit_master_to_box`: empty → None; the never-stretch/never-crop rule as
+  properties across six target aspects (canvas == box, fill ≈ 1.0);
+  nearest-CONTENT-aspect selection pixel-sampled with two masters; upscale
+  reporting;
+- `load_masters`: file discovery, content bbox + aspect computation, None dir;
+- `replace_last_panel` end-to-end on synthetic strips: stretch path (red panel
+  lands exactly in the detected box; panel 1, top and bottom margins
+  untouched), masters path (fitted master content replaces the panel), and the
+  bottom dark-border guard (full-width black band survives; replacement snaps
+  above it). Test date keys are chosen to never collide with
+  MANUAL_LAST_PANEL_BOXES / boundary_overrides.json.
+
+CI runs it after the Pillow install step, before the full-tree drift guard.

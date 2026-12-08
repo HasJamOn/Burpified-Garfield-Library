@@ -49,6 +49,12 @@ jobs:
       - name: Install generator dependencies
         run: pip install pillow
 
+      # Image-pipeline unit tests on SYNTHETIC fixtures only (no real strip
+      # art): panel detection, the never-stretch/never-crop fit rule, the
+      # bottom-border guard, and the end-to-end replacement path.
+      - name: Run panel-fit tests
+        run: python scripts/test_panel_fit.py
+
       - name: Regenerated pages are up to date (full tree)
         run: |
           python recreate_garfield_archive.py --output-dir archive --rebuild-index

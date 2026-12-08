@@ -117,6 +117,10 @@ python build_burp_page.py        # regenerate archive/burp.html
 node scripts/test_burp_logic.js  # unit tests: queue, flush, honeypot, duel
                                  # tokens, /health, migration, image guards,
                                  # page + deploy-config wiring
+python scripts/test_panel_fit.py # image-pipeline tests: panel detection,
+                                 # master-fit rule, border guards (synthetic
+                                 # fixtures only - never commit real strip art
+                                 # as a test fixture)
 ```
 
 ## License
