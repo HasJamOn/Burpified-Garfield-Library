@@ -29,8 +29,11 @@ worker/               # Cloudflare Worker source for the voting backend
   src/index.js        # tally API: /vote /duel /duel-pair /month /leaderboard
 last_panel.png        # the replacement BURP panel artwork
 elements/             # alpha cutouts used to compose the panel
-recreate_garfield_archive.py  # main archive build pipeline
-build_burp_page.py    # generates archive/burp.html (edit this, not the HTML)
+recreate_garfield_archive.py  # CLI/orchestrator (thin since the 2026-12-08 split)
+panel_fit.py          # image pipeline: panel detection, master fit, replacement
+pagegen.py            # HTML templates: archive index + month + copyright pages
+site_chrome.py        # single home for shared chrome (header/footer/CSS/JS)
+build_burp_page.py    # generates archive/burp.html (chrome lives in site_chrome.py)
 scripts/              # helper scripts (deploy_pages.py, seed_d1.py, tests)
 scripts/legacy/       # one-off historical fixes + superseded page-injection
                       #   helpers (the generators emit the voting markup natively)

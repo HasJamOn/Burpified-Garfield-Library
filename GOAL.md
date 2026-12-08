@@ -433,3 +433,38 @@ copies with no offsite replica.
   in push-sized chunks; one-shot reflog-expire + aggressive gc), previously
   invisible because of the exclude file. They are kept for the record, not
   re-run: current pushes are plain `git push`, and gc is a local op.
+
+
+## Decision log — architecture: chrome seam + generator split (2026-12-08)
+
+Post-audit architecture candidates #1 (chrome partial seam) and #2 (monolith
+split) are implemented. Both are verified **byte-identical** against the
+committed tree (burp no-op + full-tree drift guard, zero diff), so the
+refactor changed no page output — pure structure.
+
+- **`site_chrome.py`** (new): single home for `SITE_HEADER_CSS`, `HALL_CSS`,
+  `HALL_SCRIPT`, `BURP_MONTH_SCRIPT`, `site_header()`, `site_footer()` — moved
+  verbatim from `recreate_garfield_archive.py` — plus the burp arena's
+  dark-mode variants (`BURP_HEADER_CSS`, `BURP_FOOTER_CSS`, `BURP_FOOTER`)
+  extracted from `build_burp_page.py`'s TEMPLATE. `site_header` gained
+  active-state support on the burp link (`cls("burp", "nav-cta")`), which
+  reproduces the arena's `class="nav-cta active"` byte-exactly while leaving
+  month-page output unchanged. `build_burp_page.py`'s TEMPLATE now carries
+  guarded chrome markers (`/*==HEADER_CSS==*/`, `/*==FOOTER_CSS==*/`,
+  `/*==SITE_HEADER==*/`, `/*==BURP_FOOTER==*/`) filled at build time; `main()`
+  asserts every marker is present before filling and none survive after.
+  Still hand-written: `archive/behind-the-burps.html` and `archive/privacy.html`
+  (future work: convert them to generator output so ALL chrome has one home).
+- **`recreate_garfield_archive.py` split** (1091 lines → 89-line CLI):
+  - `panel_fit.py` — the image pipeline verbatim (`png_dimensions` …
+    `replace_last_panel`, `extract_date`, `iter_strip_files`,
+    `process_strips`, `MANUAL_LAST_PANEL_BOXES` + the
+    `boundary_overrides.json` load; both stay repo-root-relative so the
+    overrides resolve exactly as before);
+  - `pagegen.py` — `build_copyright_page`, `build_archive_html`,
+    `rebuild_entries_from_output` verbatim;
+  - `recreate_garfield_archive.py` — argparse CLI plus explicit re-exports so
+    `scripts/legacy/*` (`import recreate_garfield_archive as R`) keep working.
+    CI's compile step now globs root `*.py`.
+- Verification gates run for both steps: `py_compile` (all), `build_burp_page.py`
+  no-op, full `--rebuild-index` drift guard (zero diff), legacy import check.

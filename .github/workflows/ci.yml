@@ -30,7 +30,7 @@ jobs:
 
       # Generators and helper scripts must stay syntactically valid.
       - name: Compile Python sources
-        run: python -m py_compile recreate_garfield_archive.py build_burp_page.py scripts/*.py scripts/legacy/*.py
+        run: python -m py_compile *.py scripts/*.py scripts/legacy/*.py
 
       # The two _headers copies are documented as byte-identical mirrors;
       # Pages only reads the one at the deploy output root, so they must not drift.
