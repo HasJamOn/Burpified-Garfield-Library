@@ -543,7 +543,8 @@ function pendingOf(sb) {
     for (const rel of ["_headers", path.join("archive", "_headers")]) {
       const p = path.join(ROOT, rel);
       if (!fs.existsSync(p)) { t(rel + " exists", false); continue; }
-      const h = fs.readFileSync(p, "utf8");
+      // Normalize CRLF so the pattern holds regardless of checkout line endings.
+      const h = fs.readFileSync(p, "utf8").replace(/\r\n/g, "\n");
       t(rel + ": png immutable", /png\n\s+Cache-Control: public, max-age=31536000, immutable/.test(h));
       t(rel + ": html short-cache + revalidate", /html\n\s+Cache-Control: public, max-age=300, must-revalidate/.test(h));
       t(rel + ": js short-cache + revalidate", /js\n\s+Cache-Control: public, max-age=300, must-revalidate/.test(h));
