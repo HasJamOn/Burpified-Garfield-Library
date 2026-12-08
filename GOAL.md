@@ -417,3 +417,19 @@ copies with no offsite replica.
   `--dry-run` builds and guards without uploading. README's Deployment section
   updated; the old `wrangler pages deploy .` instruction was a deploy-tree
   hazard (this machine's working tree holds ~70k files incl. originals).
+
+## Decision log — follow-up hygiene: key moved out of tree, local automation made visible (2026-12-08)
+
+- **SSH key pair moved out of the project tree**: `.ollama/id_ed25519{,.pub}`
+  (stray, generated inside the repo when a tool ran with this dir as cwd; the
+  git remote is HTTPS and nothing referenced the key) now lives in the user's
+  `~/.ssh/`. The stray `.ollama/cache|models` remnants stay gitignored.
+- **`.git/info/exclude` cleaned** (local-only file): it hid `*.sh` and
+  `*.log`, diverging from the committed `.gitignore` and making repo
+  automation invisible/undocumented. `*.log` is already covered by
+  `.gitignore`; the `*.sh` lines are gone.
+- **`batch_push.sh` + `gc_run.sh` moved to `scripts/legacy/`** and committed:
+  they were one-time historical automation (batch-committing the 17,699 strips
+  in push-sized chunks; one-shot reflog-expire + aggressive gc), previously
+  invisible because of the exclude file. They are kept for the record, not
+  re-run: current pushes are plain `git push`, and gc is a local op.
