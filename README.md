@@ -31,7 +31,7 @@ last_panel.png        # the replacement BURP panel artwork
 elements/             # alpha cutouts used to compose the panel
 recreate_garfield_archive.py  # main archive build pipeline
 build_burp_page.py    # generates archive/burp.html (edit this, not the HTML)
-scripts/              # helper scripts (seed_d1.py, test_burp_logic.js)
+scripts/              # helper scripts (deploy_pages.py, seed_d1.py, tests)
 scripts/legacy/       # one-off historical fixes + superseded page-injection
                       #   helpers (the generators emit the voting markup natively)
 _headers              # Cloudflare Pages cache policy (copy lives in archive/ too)
@@ -80,14 +80,21 @@ in `scripts/legacy/`. See `GOAL.md` for the full spec and decision history.
 
 - **GitHub Pages (current live host):** serves the **repo root**; `index.html`
   is a redirect stub to `archive/index.html`. Push to `main` and Pages updates.
-- **Cloudflare Pages (planned/parallel):** deploy the **repo root** as the
-  output directory —
-  `npx wrangler pages deploy . --project-name burpified-archive`.
-  Every relative asset path assumes this root (`archive/burp.html` →
-  `../assets/js/voting-client.js`, month pages → `../../assets/js/...`), and
-  the root `_headers` file carries the cache policy (`*` patterns match nested
-  paths). `archive/_headers` is a byte-identical mirror kept only in case
-  `archive/` is ever deployed as its own Pages root — keep the two in sync.
+- **Cloudflare Pages (planned/parallel):** deploy with
+  `python scripts/deploy_pages.py` — it exports the committed git tree to
+  `deploy_export/` (gitignored), refuses to ship if local-only material
+  (`archive/_raw`, `ai_panel/`, `qa_archive/`, ...) appears in the export or
+  the 20,000-file ceiling is near, then runs
+  `npx wrangler pages deploy deploy_export --project-name burpified-archive`.
+  Do **not** run `wrangler pages deploy .` from the working tree: this machine's
+  repo root holds ~70k files including gitignored copyrighted originals that
+  must never ship. Every relative asset path assumes the repo-root deploy
+  (`archive/burp.html` → `../assets/js/voting-client.js`, month pages →
+  `../../assets/js/...`), and the root `_headers` file carries the cache
+  policy (single-splat patterns; a `*` splat greedily matches nested paths —
+  at most one splat per URL is allowed). `archive/_headers` is a byte-identical
+  mirror kept only in case `archive/` is ever deployed as its own Pages root —
+  keep the two in sync (CI enforces parity).
 - **File-count ceiling:** the repo tracks ~18,400 files (17,699 strip PNGs +
   583 month pages + assets/scripts), close to Cloudflare Pages' **20,000-file
   per-deployment ceiling**. Do not add generated content (masters, raw panels,

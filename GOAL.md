@@ -380,3 +380,40 @@ dead-surface cleanup are now implemented.
   and `rebuild_entries_from_output()`; it stays in `scripts/`, not `scripts/legacy/`.
 - `.gitignore`: added `AppData/` and `Google/` (stray browser-profile dirs that
   appeared in the project tree; never commit).
+
+## Decision log — post-audit hygiene pass: orphan removal, _headers splat fix, clean-export deploy (2026-12-08)
+
+Follow-up to the 2026-12-08 audit — hygiene items only. The durability item
+(encrypted offsite backup of `archive/_raw` + `ai_panel/` masters +
+`qa_archive/`) was **explicitly declined by the operator**: no backups of the
+raws or any copyrighted material, ever. Those directories remain single local
+copies with no offsite replica.
+
+- **Root `copyright.html` deleted** (orphan): nothing linked to it — every
+  month page links `../copyright.html`, i.e. `archive/copyright.html` — and
+  the stale root copy had diverged from the generator-built one.
+  `archive/copyright.html` (built by `build_copyright_page()`) is the only
+  copyright page. Earlier log lines mentioning "both copies" predate this.
+- **`patch_result.txt` deleted**: one-off QA report of 2026-12-07 whose
+  substance is already recorded in this log.
+- **Three dead one-off scripts moved to `scripts/legacy/`**:
+  `add_vote_breakdown.py`, `build_vote_harness.py`, `patch_month_script.py` —
+  zero references from generators, CI or docs (the generators emit the voting
+  markup natively now). `inject_theme.py` stays in `scripts/`: live dependency
+  of both generators (see note in the previous section).
+- **`_headers` splat fix** (both copies byte-identical; CI parity green):
+  the old `/archive/*/*.png` rule carried TWO splats; Cloudflare docs allow at
+  most ONE per URL, so the strip-image cache rule likely never applied. The
+  duplicate `/assets/js/*.js` rule was dropped too — overlapping Cache-Control
+  rules comma-join into conflicting directives (docs' RFC 9111 warning). New
+  policy is three single-splat rules: `/*.png` (1y immutable), `/*.html` and
+  `/*.js` (300s must-revalidate); a splat greedily matches across `/`, so all
+  depths are covered. **TODO:** `curl -I` a strip URL + month page at the next
+  CF deploy to confirm.
+- **`scripts/deploy_pages.py`**: deploys via a clean `git archive HEAD` export
+  (`deploy_export/`, gitignored) with guards — refuses a dirty tree, refuses
+  if local-only dirs (`_raw`, `ai_panel`, `qa_archive`, caches, secrets) appear
+  in the export, enforces the 19,500-warn / 20,000-fail file ceiling;
+  `--dry-run` builds and guards without uploading. README's Deployment section
+  updated; the old `wrangler pages deploy .` instruction was a deploy-tree
+  hazard (this machine's working tree holds ~70k files incl. originals).

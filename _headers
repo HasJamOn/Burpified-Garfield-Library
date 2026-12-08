@@ -1,25 +1,37 @@
 # Cloudflare Pages cache policy.
 # Byte-identical copies live at the repo root and in archive/ (CI enforces
 # `diff -u _headers archive/_headers`): Pages only reads `_headers` from the
-# deploy output root, and the documented deployment root is the REPO ROOT
-# (`npx wrangler pages deploy .`). All relative asset paths assume the repo-root
-# deploy (archive/burp.html -> ../assets/js/voting-client.js), so archive/_headers
-# is a safety copy in case `archive/` is ever deployed on its own. "*" in path
-# patterns matches nested paths, so the rules below cover every strip image,
-# page and script in the tree.
+# deploy output root, and the deployment root is the repo root (exported via
+# `python scripts/deploy_pages.py`, which deploys a clean git-tree export).
+# All relative asset paths assume the repo-root deploy
+# (archive/burp.html -> ../assets/js/voting-client.js), so archive/_headers
+# is a safety copy in case `archive/` is ever deployed on its own.
 #
-# Strip images: fixed content, dated filenames -> cache for a year, immutable.
+# Pattern semantics (Cloudflare Pages docs, re-verified 2026-12-08): a splat
+# `*` greedily matches ALL characters including `/`, and a URL may contain at
+# most ONE splat. Each rule below is therefore a single-splat pattern that
+# covers every file of its type at any depth — `/*.png` catches the root PNGs,
+# elements/ and every archive/YYYY/strips/*.png strip image.
+# History: the old `/archive/*/*.png` rule carried TWO splats, which the docs
+# forbid; it likely never applied to the strip images at all and is gone.
+# `/assets/js/*.js` was dropped too: it overlapped `/*.js`, and overlapping
+# Cache-Control rules are comma-joined into conflicting directives (the docs
+# warn that a duplicate max-age makes RFC 9111 caches use the first value or
+# treat the response as stale).
+# TODO at next Cloudflare Pages deploy: confirm with `curl -I` that a strip
+# URL and a month page carry the headers below.
+
+# Images (root PNGs, elements/, all strip images): fixed content, dated
+# filenames -> cache for a year, immutable.
 /*.png
   Cache-Control: public, max-age=31536000, immutable
-/archive/*/*.png
-  Cache-Control: public, max-age=31536000, immutable
 
-# HTML pages: revalidate often so archive/leaderboard changes propagate.
+# HTML pages (root stub, index, month pages, burp/copyright/privacy/etc.):
+# revalidate often so archive/leaderboard changes propagate.
 /*.html
   Cache-Control: public, max-age=300, must-revalidate
 
-# Voting client: must propagate updates within minutes, not days.
+# JavaScript (root scripts and assets/js/): must propagate updates within
+# minutes, not days.
 /*.js
-  Cache-Control: public, max-age=300, must-revalidate
-/assets/js/*.js
   Cache-Control: public, max-age=300, must-revalidate
