@@ -20,6 +20,13 @@ venv/
 .unsloth_sandbox_remap.json
 worker/.wrangler/
 
+# Local QA scratch sheets + stray tool dirs (never commit)
+chk/
+r9_render_check*.png
+.ollama/
+Microsoft/
+Ollama/
+
 # Secrets / credentials — never commit (wrangler OAuth artifacts, env files)
 .dev.vars
 oauth_url.txt

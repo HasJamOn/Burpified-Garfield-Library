@@ -84,6 +84,17 @@ closes); voting is buttons/keys only (`1`/`2`), never image clicks.
   (`--rebuild-index`). Spot-checks across aspect buckets pass. Earlier
   CLOCK-panel outputs fully replaced. (Modern site removed 2026-12-06 per
   user request — folder + build_modern_site.py deleted.)
+- REPROCESS r11 2026-12-08 — full re-crop with the merged 2,749-entry
+  boundary_overrides.json (r9+r10 QA rounds): all 17,699 strips rebuilt from
+  archive/_raw (~6 min), 585 pages regenerated; 2,614 override-dated strips
+  changed vs the prior build. QA: round-6 exposure bug verified fixed
+  (2015-05-04/09 controls + sweep_visible samples); border sweep over all
+  4,867 divergent strips: 0 borders lost/gained vs prior build (qa_archive/
+  round11_rebuild/border_diff.json). Found and fixed same day: the
+  vote-breakdown.js script tag had been mangled in the month/index/burp
+  templates since 5278c207 (pages shipped
+  `<script src="...assets/js/defer></script>`); templates repaired, pages
+  regenerated, burp.html no-op check green.
 - Contact email set 2026-12-06: hasjamon@outlook.com (copyright.html both
   copies + recreate_garfield_archive.py template). Optional: elements/
   variant layout; garfield.png has a stray skin fragment in its corner
