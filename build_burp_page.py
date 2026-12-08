@@ -24,6 +24,9 @@ import re
 import sys
 from pathlib import Path
 
+from site_chrome import (BURP_FOOTER, BURP_FOOTER_CSS, BURP_HEADER_CSS,
+                          site_header)
+
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "archive" / "burp.html"
 
@@ -45,23 +48,7 @@ TEMPLATE = r"""<!DOCTYPE html>
       --ok: #7ee08a; --warn: #ffc46b;
     }
     body { font-family: Georgia, serif; max-width: min(1700px, 96vw); margin: 2rem auto; padding: 0 1rem; background: var(--bg); color: var(--fg); }
-    .site-header {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 0.75rem 1rem; padding: 0.75rem 1rem; margin-bottom: 1.5rem;
-      background: var(--card); border: 1px solid var(--line); border-radius: 10px;
-      box-shadow: 0 1px 3px rgba(0,0,0,.05);
-    }
-    .site-header .brand { font-weight: bold; font-size: 1.05rem; color: var(--fg); text-decoration: none; }
-    .site-header .brand:hover { color: var(--accent); }
-    .site-header .nav-links { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.75rem; }
-    .site-header .nav-links a { color: var(--link); text-decoration: none; padding: 0.32rem 0.6rem; border-radius: 6px; font-size: 0.94rem; }
-    .site-header .nav-links a:hover { background: var(--kbd); }
-    .site-header .nav-links a.nav-cta {
-      color: #fff; font-weight: bold; padding: 0.42rem 0.9rem; border-radius: 8px;
-      background: linear-gradient(180deg, var(--accent-hi), var(--accent));
-      box-shadow: 0 2px 5px rgba(21,101,192,.28);
-    }
-    .site-header .nav-links a.nav-cta:hover { filter: brightness(1.08); }
+/*==HEADER_CSS==*/
     a { color: var(--link); }
     h1 { margin-bottom: 0.1rem; }
     .subtitle { color: var(--mut); margin-bottom: 1rem; }
@@ -107,20 +94,11 @@ TEMPLATE = r"""<!DOCTYPE html>
     .lightbox img { max-width: 96vw; max-height: 96vh; cursor: zoom-in; }
     .lightbox.native img { max-width: none; max-height: none; cursor: zoom-out; }
     .lightbox .hint { position: fixed; bottom: 1rem; left: 50%; transform: translateX(-50%); color: #ccc; font-size: 0.9rem; }
-    footer { margin-top: 3rem; padding: 1.25rem 1rem; border-top: 3px solid #b00; text-align: center; color: var(--mut); font-size: 0.9rem; }
+/*==FOOTER_CSS==*/
   </style>
 </head>
 <body>
-  <header class="site-header">
-    <a class="brand" href="index.html">Burpified Garfield Library</a>
-    <nav class="nav-links" aria-label="Primary navigation">
-      <a href="index.html">Archive Index</a>
-      <a href="burp.html" class="nav-cta active" aria-current="page">Burp vs. Burp</a>
-      <a href="privacy.html">Privacy</a>
-      <a href="copyright.html">Copyright</a>
-      <a href="behind-the-burps.html">Behind the Burps</a>
-    </nav>
-  </header>
+  /*==SITE_HEADER==*/
 
   <main>
   <h1>Burp vs. Burp</h1>
@@ -174,11 +152,7 @@ TEMPLATE = r"""<!DOCTYPE html>
 
   </main>
 
-  <footer>
-    <span style="display: block;">Garfield &copy; Jim Davis / Paws, Inc. Strips shown in altered/transformative form.</span>
-    <span style="display: block; margin-top: 0.4rem;"><a href="copyright.html">Rights &amp; removal info</a> &middot; <a href="privacy.html">Privacy</a> &middot; <a href="index.html">Archive Index</a> &middot; <a href="behind-the-burps.html">Behind the Burps</a></span>
-    <div id="vote-breakdown" class="vote-breakdown" data-vote-breakdown></div>
-  </footer>
+  /*==BURP_FOOTER==*/
 
   <div class="lightbox" id="lightbox"><img id="lbimg" alt=""><div class="hint">click image: fit / 100% &middot; click outside or Esc: close</div></div>
 
@@ -512,6 +486,20 @@ TEMPLATE = r"""<!DOCTYPE html>
 def main() -> None:
     html = TEMPLATE
     assert "__API_BASE__" not in html or True  # placeholder only used by client
+    # Chrome comes from site_chrome.py (single home for header/footer CSS +
+    # markup); markers keep the TEMPLATE readable and the guards below make
+    # sure no marker can silently survive into the shipped page.
+    for marker, value in (
+        ("/*==HEADER_CSS==*/", BURP_HEADER_CSS),
+        ("/*==FOOTER_CSS==*/", BURP_FOOTER_CSS),
+        ("/*==SITE_HEADER==*/", site_header("", "burp")),
+        ("/*==BURP_FOOTER==*/", BURP_FOOTER),
+    ):
+        assert marker in html, f"guard: chrome marker {marker} missing from template"
+        html = html.replace(marker, value)
+    for marker in ("/*==HEADER_CSS==*/", "/*==FOOTER_CSS==*/",
+                   "/*==SITE_HEADER==*/", "/*==BURP_FOOTER==*/"):
+        assert marker not in html, f"guard: chrome marker {marker} left in output"
     for placeholder in ("__STRIPS_JSON__",):
         assert placeholder not in html, f"guard: template placeholder {placeholder} left in output"
     assert "/*==LOGIC==*/" in html and "/*==END LOGIC==*/" in html, "guard: logic markers missing"
