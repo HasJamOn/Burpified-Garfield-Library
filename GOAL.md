@@ -343,3 +343,40 @@ wired into all 584 voting pages (month pages + burp arena). Key decisions:
 - **"Transparency: tweaked, skipped, voted down" section removed** along
   with its `<details>` cards and now-unused CSS; test assertion flipped to
   guard against reintroduction. 145/145 tests pass.
+
+
+## Decision log — repo-hygiene pass: trap code removed, full-tree CI drift guard (2026-12-08)
+
+Full-project audit (improve-codebase-architecture + code-review skills) produced an
+architecture report; its top recommendation (CI drift guard) paired with the
+dead-surface cleanup are now implemented.
+
+- **Dead surface deleted** from `recreate_garfield_archive.py` (~150 + ~50 lines):
+  - the localStorage-only v1 `build_burp_page()` fallback — a silent spec-violating
+    path that could regenerate a pre-migration burp page whenever
+    `build_burp_page.py` was missing or `--output-dir` was not the repo's `archive/`;
+  - the redacted-fetch stubs (`fetch_site_years` / `fetch_month_strips`), the dead
+    `--fetch-year` / `--fetch-month` / `--fetch-all` / `--start-year` / `--end-year` /
+    `--skip-done-months` / `--delay` flags, their fetch loop in `main()`, and the
+    "No input strips found" message that recommended the dead flags;
+  - unused `import time`; module docstring fetch example replaced.
+  - The burp page is now a **hard dependency** on `build_burp_page.py` (loud
+    ImportError if missing). Rebuilding into any directory other than the repo's
+    `archive/` now fails loudly with an explanation: the v2 template bakes in the
+    `../assets/...` depth of `archive/burp.html`, so it can only generate there.
+- **Full-tree CI drift guard**: CI now runs `python recreate_garfield_archive.py
+  --output-dir archive --rebuild-index` + `git diff --exit-code -- archive/`, so
+  drift in ANY of the 588 generated pages (index + 583 month + burp + copyright)
+  fails the PR, not the live site. The mangled-`vote-breakdown.js`-tag bug class
+  (5278c207 → 42127487) is now mechanically caught for the whole tree. Verified
+  no-op against the current tree (~17s locally). `--rebuild-index` needs only
+  Pillow (imports at module top; the rebuild path never decodes images).
+- **e2e leaderboard test wired into CI** (`scripts/test_leaderboard_e2e.js`: real
+  worker handler vs real SQLite via node:sqlite, 10/10). Suite totals now:
+  197 unit + 10 e2e, all passing. (The "(36 tests)" figure in the burp-page RULE
+  above predates the v3 migration and the growth since.)
+- **Note**: `scripts/inject_theme.py` is NOT a superseded one-off — it is a live
+  dependency of both `build_burp_page.py` (theme injection for the no-op guard)
+  and `rebuild_entries_from_output()`; it stays in `scripts/`, not `scripts/legacy/`.
+- `.gitignore`: added `AppData/` and `Google/` (stray browser-profile dirs that
+  appeared in the project tree; never commit).

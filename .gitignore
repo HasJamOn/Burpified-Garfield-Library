@@ -26,6 +26,8 @@ r9_render_check*.png
 .ollama/
 Microsoft/
 Ollama/
+AppData/
+Google/
 
 # Secrets / credentials — never commit (wrangler OAuth artifacts, env files)
 .dev.vars

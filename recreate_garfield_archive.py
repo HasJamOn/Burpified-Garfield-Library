@@ -4,11 +4,10 @@ Recreate a Petr Zika-style Garfield comics archive (year/month HTML pages)
 with the last panel of every strip replaced by the burp punchline panel image.
 
 Usage:
-  1. Process a local directory of comic strips (e.g. YYYY-MM-DD.png/gif/jpg):
+  Process a local directory of comic strips (e.g. YYYY-MM-DD.png/gif/jpg):
        python3 recreate_garfield_archive.py --input-dir ./strips --panel image_274008.png --output-dir ./archive
 
-  2. Or fetch a specific year/month from an online archive and process it locally:
-       python3 recreate_garfield_archive.py --fetch-year 1990 --fetch-month 1 --panel image_274008.png --output-dir ./archive
+  Originals are never downloaded: supply source strips locally via --input-dir.
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ import html
 import re
 import struct
 import sys
-import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Iterable
@@ -586,27 +584,6 @@ def extract_date(path: Path) -> tuple[int, int, int] | None:
     return None
 
 
-def fetch_site_years() -> list[int]:
-    """DEPRECATED: network fetching of original strips was removed.
-
-    This repository intentionally does not ship code that downloads the
-    copyrighted originals. To rebuild the archive, supply the source strips
-    locally (see --input-dir) and this script will transform them.
-    """
-    raise SystemExit(
-        "Fetching original strips is not supported in this repository.\n"
-        "Provide transformed-source strips via --input-dir instead."
-    )
-
-
-def fetch_month_strips(year: int, month: int, raw_dir: Path, delay: float = 0.5) -> list[Path]:
-    """DEPRECATED: see fetch_site_years()."""
-    raise SystemExit(
-        "Fetching original strips is not supported in this repository.\n"
-        "Provide transformed-source strips via --input-dir instead."
-    )
-
-
 SITE_HEADER_CSS = """
     .site-header {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
@@ -801,157 +778,6 @@ def build_copyright_page(output_dir: Path) -> None:
     (output_dir / "copyright.html").write_text(page, encoding="utf-8")
 
 
-def build_burp_page(output_dir: Path, entries: dict[tuple[int, int], list[tuple[int, str]]]) -> None:
-    """Write burp.html: Burp vs. Burp matchup voting with stats + leaderboard (localStorage)."""
-    import json as _json
-
-    strips: list[dict[str, str]] = []
-    for (y, m), days in sorted(entries.items()):
-        for d, rel in sorted(days):
-            stem = Path(rel).stem  # unique even for duplicate-date _N suffixes
-            label = f"{y}-{m:02d}-{d:02d}"
-            extra = stem[len(f"{y}-{m:02d}-{d:02d}"):]
-            if extra:
-                label += f" ({extra.lstrip('_')})"
-            strips.append({"id": stem, "src": f"{y}/{rel}", "label": label})
-    data_json = _json.dumps(strips)
-
-    page = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Burp vs. Burp</title>
-  <style>
-    body {{ font-family: Georgia, serif; max-width: 1100px; margin: 2rem auto; padding: 0 1rem; background: #fafafa; color: #222; }}
-    nav {{ margin-bottom: 1rem; }}
-    h1 {{ margin-bottom: 0.1rem; }}
-    .subtitle {{ color: #555; margin-bottom: 1rem; }}
-    .arena {{ display: grid; grid-template-columns: 1fr auto 1fr; gap: 1rem; align-items: stretch; margin: 1rem 0; }}
-    @media (max-width: 700px) {{ .arena {{ grid-template-columns: 1fr; }} .vs {{ padding: 0; }} }}
-    .card {{ background: #fff; border: 2px solid #ddd; border-radius: 8px; padding: 1rem; text-align: center; }}
-    .card img {{ max-width: 100%; height: auto; display: block; margin: 0 auto 0.5rem; cursor: pointer; }}
-    .rec {{ color: #555; font-size: 0.9rem; margin: 0.25rem 0 0.75rem; }}
-    .vote {{ font-size: 1.1rem; padding: 0.6rem 1.4rem; border: none; border-radius: 6px; background: #b00; color: #fff; cursor: pointer; }}
-    .vote:hover {{ background: #d11; }}
-    .vs {{ align-self: center; font-size: 2rem; font-weight: bold; color: #b00; padding: 0 0.5rem; }}
-    .controls {{ text-align: center; margin: 1rem 0; }}
-    .controls button {{ font-size: 1rem; padding: 0.5rem 1.2rem; border-radius: 6px; border: 1px solid #aaa; background: #fff; cursor: pointer; margin: 0 0.3rem; }}
-    .stats {{ display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 1rem 0; }}
-    .stat {{ background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 0.6rem 1rem; }}
-    .stat b {{ font-size: 1.3rem; }}
-    .boards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }}
-    .board {{ background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1rem; }}
-    .board h3 {{ margin-top: 0; }}
-    .board ol {{ padding-left: 1.4rem; margin: 0; }}
-    .board li {{ margin: 0.3rem 0; font-size: 0.92rem; }}
-    .board img {{ max-width: 100%; height: auto; }}
-    #toast {{ text-align: center; min-height: 1.6em; font-weight: bold; color: #0645ad; }}
-    kbd {{ background: #eee; border: 1px solid #ccc; border-radius: 3px; padding: 0 0.3em; }}
-  </style>
-</head>
-<body>
-  <nav><a href="index.html">Archive Index</a> &middot; <a href="copyright.html">Copyright &amp; Takedown</a></nav>
-  <h1>Burp vs. Burp</h1>
-  <p class="subtitle">Two random burpified strips enter. You pick the winner. Keys: <kbd>1</kbd> / <kbd>2</kbd> vote, <kbd>space</kbd> skip. Votes live in this browser only.</p>
-  <div id="toast"></div>
-  <div class="arena">
-    <div class="card" id="card0"><h2 id="label0"></h2><img id="img0" alt=""><p class="rec" id="rec0"></p><button class="vote" id="vote0">Vote left (<kbd>1</kbd>)</button></div>
-    <div class="vs">VS</div>
-    <div class="card" id="card1"><h2 id="label1"></h2><img id="img1" alt=""><p class="rec" id="rec1"></p><button class="vote" id="vote1">Vote right (<kbd>2</kbd>)</button></div>
-  </div>
-  <div class="controls">
-    <button id="skip">Skip matchup (space)</button>
-    <button id="reset">Reset my votes</button>
-  </div>
-  <h2>My stats</h2>
-  <div class="stats">
-    <div class="stat"><b id="stStrips"></b><br>strips in arena</div>
-    <div class="stat"><b id="stBouts"></b><br>my matchups judged</div>
-    <div class="stat"><b id="stRated"></b><br>strips I've rated</div>
-  </div>
-  <h2>Leaderboard (my votes)</h2>
-  <div class="boards">
-    <div class="board"><h3>Most wins</h3><ol id="boardWins"></ol></div>
-    <div class="board"><h3>Best win rate (min 3 bouts)</h3><ol id="boardRate"></ol></div>
-    <div class="board"><h3>Most battle-tested</h3><ol id="boardBouts"></ol></div>
-  </div>
-  {site_footer('')}
-<script>
-const STRIPS = {data_json};
-const KEY = "burpVsBurp.v1";
-let store = {{bouts: 0, v: {{}}}};
-try {{ const s = JSON.parse(localStorage.getItem(KEY)); if (s && s.v) store = s; }} catch (e) {{}}
-const save = () => {{ try {{ localStorage.setItem(KEY, JSON.stringify(store)); }} catch (e) {{}} }};
-const rec = id => store.v[id] || [0, 0];
-const boutsOf = id => rec(id)[0] + rec(id)[1];
-const rateOf = id => {{ const [w, l] = rec(id); return (w + l) ? w / (w + l) : 0; }};
-const fmtRec = id => {{ const [w, l] = rec(id); return w + l ? `${{w}}W–${{l}}L (${{Math.round(rateOf(id) * 100)}}%)` : "unrated — be the first judge!"; }};
-let cur = [-1, -1];
-function pick() {{
-  if (STRIPS.length < 2) return;
-  let a = Math.floor(Math.random() * STRIPS.length), b = a;
-  while (b === a) b = Math.floor(Math.random() * STRIPS.length);
-  cur = [a, b];
-  render();
-}}
-function render() {{
-  [0, 1].forEach(i => {{
-    const s = STRIPS[cur[i]];
-    document.getElementById("img" + i).src = s.src;
-    document.getElementById("img" + i).alt = "Burpified Garfield " + s.label;
-    document.getElementById("label" + i).textContent = s.label;
-    document.getElementById("rec" + i).textContent = fmtRec(s.id);
-  }});
-  renderStats();
-}}
-function renderStats() {{
-  document.getElementById("stStrips").textContent = STRIPS.length;
-  document.getElementById("stBouts").textContent = store.bouts;
-  document.getElementById("stRated").textContent = Object.keys(store.v).length;
-  const rated = Object.keys(store.v);
-  const byWins = [...rated].sort((a, b) => rec(b)[0] - rec(a)[0]).slice(0, 10);
-  const byRate = rated.filter(id => boutsOf(id) >= 3).sort((a, b) => rateOf(b) - rateOf(a) || rec(b)[0] - rec(a)[0]).slice(0, 10);
-  const byBouts = [...rated].sort((a, b) => boutsOf(b) - boutsOf(a)).slice(0, 10);
-  const li = (id, extra) => {{
-    const s = STRIPS.find(x => x.id === id);
-    const name = s ? s.label : id;
-    const src = s ? s.src : "";
-    return `<li><a href="${{src}}">${{name}}</a> — ${{extra}}</li>`;
-  }};
-  document.getElementById("boardWins").innerHTML = byWins.map(id => li(id, rec(id)[0] + " wins")).join("") || "<li>No votes yet.</li>";
-  document.getElementById("boardRate").innerHTML = byRate.map(id => li(id, Math.round(rateOf(id) * 100) + "% (" + rec(id)[0] + "W–" + rec(id)[1] + "L)")).join("") || "<li>Needs 3+ bouts.</li>";
-  document.getElementById("boardBouts").innerHTML = byBouts.map(id => li(id, boutsOf(id) + " bouts")).join("") || "<li>No votes yet.</li>";
-}}
-const toast = msg => {{ const t = document.getElementById("toast"); t.textContent = msg; }};
-function vote(i) {{
-  const w = STRIPS[cur[i]], l = STRIPS[cur[1 - i]];
-  const rw = rec(w.id); store.v[w.id] = [rw[0] + 1, rw[1]];
-  const rl = rec(l.id); store.v[l.id] = [rl[0], rl[1] + 1];
-  store.bouts++;
-  save();
-  toast(`${{w.label}} beats ${{l.label}}!`);
-  pick();
-}}
-document.getElementById("vote0").onclick = () => vote(0);
-document.getElementById("vote1").onclick = () => vote(1);
-document.getElementById("img0").onclick = () => vote(0);
-document.getElementById("img1").onclick = () => vote(1);
-document.getElementById("skip").onclick = () => {{ toast("Skipped."); pick(); }};
-document.getElementById("reset").onclick = () => {{ if (confirm("Erase all your Burp vs. Burp votes in this browser?")) {{ store = {{bouts: 0, v: {{}}}}; save(); render(); toast("Votes reset."); }} }};
-document.addEventListener("keydown", e => {{
-  if (e.key === "1") vote(0);
-  else if (e.key === "2") vote(1);
-  else if (e.key === " " || e.key === "n") {{ e.preventDefault(); pick(); }}
-}});
-pick();
-</script>
-</body>
-</html>
-"""
-    (output_dir / "burp.html").write_text(page, encoding="utf-8")
-
-
 def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tuple[int, str]]]) -> None:
     """Generate Petr Zika-style minimalist index.html and YYYY-MM.html pages."""
     years = sorted({y for (y, _m) in entries})
@@ -1053,12 +879,19 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
 """
     (output_dir / "index.html").write_text(index_html, encoding="utf-8")
     build_copyright_page(output_dir)
-    v2_builder = Path(__file__).resolve().parent / "build_burp_page.py"
-    if v2_builder.exists() and output_dir.resolve() == (Path(__file__).resolve().parent / "archive").resolve():
-        import build_burp_page as _v2_burp
-        _v2_burp.main()
-    else:
-        build_burp_page(output_dir, entries)
+    # GOAL RULE: the burp page is generator-built by build_burp_page.py, whose
+    # template bakes in the ../assets/... depth of archive/burp.html. Hard
+    # dependency, no fallback: refuse loudly rather than emit a stale page.
+    repo_archive = (Path(__file__).resolve().parent / "archive").resolve()
+    if output_dir.resolve() != repo_archive:
+        raise SystemExit(
+            "The Burp vs. Burp page can only be regenerated into the repo's "
+            "archive/ directory (build_burp_page.py's template assumes its depth); "
+            f"got --output-dir {output_dir}. Rebuild into archive/, or generate the "
+            "other pages and run build_burp_page.py separately."
+        )
+    import build_burp_page as _v2_burp
+    _v2_burp.main()
 
     sorted_keys = sorted(entries.keys())
     for idx, ((y, m), days) in enumerate(sorted(entries.items())):
@@ -1209,13 +1042,6 @@ def main() -> None:
     parser.add_argument("--panel", type=Path, help="Path to replacement last panel image (not needed with --rebuild-index).")
     parser.add_argument("--input-dir", type=Path, help="Local directory containing comic strip images.")
     parser.add_argument("--output-dir", required=True, type=Path, help="Output directory for modified strips & HTML archive.")
-    parser.add_argument("--fetch-year", type=int, help="(Removed) network fetching is no longer bundled.")
-    parser.add_argument("--fetch-month", type=int, help="(Removed) network fetching is no longer bundled.")
-    parser.add_argument("--fetch-all", action="store_true", help="(Removed) network fetching is no longer bundled.")
-    parser.add_argument("--start-year", type=int, default=None, help="With --fetch-all, first year to process.")
-    parser.add_argument("--end-year", type=int, default=None, help="With --fetch-all, last year to process.")
-    parser.add_argument("--skip-done-months", action="store_true",
-                        help="With --fetch-all, skip months whose HTML page already lists all its strips.")
     parser.add_argument("--rebuild-index", action="store_true",
                         help="Rebuild index/month HTML from already-processed strips without reprocessing images.")
     parser.add_argument("--masters-dir", type=Path, default=None,
@@ -1224,7 +1050,6 @@ def main() -> None:
     parser.add_argument("--reprocess", action="store_true",
                         help="Rebuild every strip from _raw sources (used with --input-dir pointing at _raw "
                              "or after a panel/master change), overwriting existing outputs.")
-    parser.add_argument("--delay", type=float, default=0.5, help="Polite delay in seconds between downloads.")
     args = parser.parse_args()
 
     if not args.rebuild_index and not args.panel:
@@ -1251,48 +1076,12 @@ def main() -> None:
     elif masters:
         print(f"Loaded {len(masters)} master(s) from {args.masters_dir}.")
     source_files: list[Path] = []
-    fetch_all_jobs: list[tuple[int, int]] = []
-
-    if args.fetch_all:
-        years = fetch_site_years()
-        if args.start_year:
-            years = [y for y in years if y >= args.start_year]
-        if args.end_year:
-            years = [y for y in years if y <= args.end_year]
-        for y in years:
-            for mo in range(1, 13):
-                if args.skip_done_months and (args.output_dir / f"{y}" / f"{y}-{mo:02d}.html").exists():
-                    print(f"Skipping {y}-{mo:02d} (page exists).")
-                    continue
-                fetch_all_jobs.append((y, mo))
-    elif args.fetch_year and args.fetch_month:
-        fetch_all_jobs.append((args.fetch_year, args.fetch_month))
-
-    raw_dir = args.output_dir / "_raw"
-    for y, mo in fetch_all_jobs:
-        try:
-            got = fetch_month_strips(y, mo, raw_dir, delay=args.delay)
-        except SystemExit as e:
-            print(f"{y}-{mo:02d}: {e}")
-            continue
-        except Exception as e:  # keep going across ~580 months
-            print(f"{y}-{mo:02d}: failed ({type(e).__name__}: {e})")
-            continue
-        source_files.extend(got)
-        if args.fetch_all:  # process incrementally so progress survives interruptions
-            n_new = process_strips(source_files, panel_img, args.output_dir, masters, args.reprocess)
-            source_files = []
-            rebuild_entries_from_output(args.output_dir)
-            print(f"{y}-{mo:02d}: done ({n_new} strip(s)).")
 
     if args.input_dir:
         source_files.extend(iter_strip_files(args.input_dir))
 
     if not source_files:
-        if args.fetch_all:
-            print("Nothing new to process (all requested months already done).")
-            return
-        raise SystemExit("No input strips found. Provide --input-dir, --fetch-year + --fetch-month, or --fetch-all.")
+        raise SystemExit("No input strips found. Provide --input-dir with your local source strips.")
 
     n_new = process_strips(source_files, panel_img, args.output_dir, masters, args.reprocess)
     rebuild_entries_from_output(args.output_dir)

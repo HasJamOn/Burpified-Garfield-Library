@@ -22,6 +22,12 @@ jobs:
       - name: Run burp logic tests
         run: node scripts/test_burp_logic.js
 
+      # Leaderboard end-to-end: the REAL worker handler against a REAL SQLite
+      # database (node:sqlite, shipped schema) - catches column/ordering/dedup
+      # drift that mock-based tests cannot. Pure node, no deps.
+      - name: Run leaderboard e2e tests
+        run: node scripts/test_leaderboard_e2e.js
+
       # Generators and helper scripts must stay syntactically valid.
       - name: Compile Python sources
         run: python -m py_compile recreate_garfield_archive.py build_burp_page.py scripts/*.py scripts/legacy/*.py
@@ -36,3 +42,14 @@ jobs:
         run: |
           python build_burp_page.py
           git diff --exit-code archive/burp.html
+
+      # Full-tree drift guard: --rebuild-index regenerates every generated page
+      # (index + 583 month pages + burp + copyright) from the committed strips,
+      # so any template/page drift fails the PR instead of the live site.
+      - name: Install generator dependencies
+        run: pip install pillow
+
+      - name: Regenerated pages are up to date (full tree)
+        run: |
+          python recreate_garfield_archive.py --output-dir archive --rebuild-index
+          git diff --exit-code -- archive/
