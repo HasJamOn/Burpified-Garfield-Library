@@ -1044,7 +1044,7 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
   </main>
   {site_footer('')}
   <script src="../assets/js/voting-client.js" defer></script>
-  <script src="../assets/js/defer></script>
+  <script src="../assets/js/vote-breakdown.js" defer></script>
   <script>
 {HALL_SCRIPT}
 </script>
@@ -1133,7 +1133,7 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
 <!-- voting-sync -->
 <input type="text" id="burp-hp" name="website" value="" tabindex="-1" autocomplete="off" aria-hidden="true" style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0">
 <script src="../../assets/js/voting-client.js" defer></script>
-<script src="../../assets/js/defer></script>
+<script src="../../assets/js/vote-breakdown.js" defer></script>
 </body>
 </html>
 """
