@@ -415,6 +415,101 @@ function pendingOf(sb) {
   }
 
   // ------------------------------------------------ worker module hardening tests
+  // /vote: changing your mind moves the vote exactly once.
+  {
+    const tmp = path.join(os.tmpdir(), "burp-votes-switch.mjs");
+    fs.copyFileSync(path.join(ROOT, "worker", "src", "index.js"), tmp);
+    const W = await import(pathToFileURL(tmp).href);
+    const st = { dedup: new Map(), haha: 0, no: 0 };
+    const run = (sql, a) => {
+      if (/INSERT OR IGNORE INTO vote_dedup/.test(sql)) {
+        if (st.dedup.has(a[0])) return 0;
+        st.dedup.set(a[0], /choice/.test(sql) ? a[2] : null); return 1;
+      }
+      if (/UPDATE strips SET burp_haha = burp_haha \+ 1, burp_no = burp_no - 1/.test(sql)) {
+        if (st.dedup.get(a[1]) !== a[2]) return 0; st.haha++; st.no--; return 1;
+      }
+      if (/UPDATE strips SET burp_no = burp_no \+ 1, burp_haha = burp_haha - 1/.test(sql)) {
+        if (st.dedup.get(a[1]) !== a[2]) return 0; st.no++; st.haha--; return 1;
+      }
+      if (/UPDATE vote_dedup SET choice/.test(sql)) {
+        if (st.dedup.get(a[1]) !== a[2]) return 0; st.dedup.set(a[1], a[0]); return 1;
+      }
+      if (/burp_haha = burp_haha \+ 1, burp_votes/.test(sql)) { st.haha++; return 1; }
+      if (/burp_no = burp_no \+ 1, burp_votes/.test(sql)) { st.no++; return 1; }
+      return 1;
+    };
+    const stmt = (sql) => ({ sql, a: [], bind(...x) { this.a = x; return this; },
+      async run() { return { meta: { changes: run(this.sql, this.a) } }; },
+      async first() {
+        if (/SELECT choice FROM vote_dedup/.test(this.sql)) return st.dedup.has(this.a[0]) ? { choice: st.dedup.get(this.a[0]) } : null;
+        return { id: 5, strip_date: "1990-01-05", burp_haha: st.haha, burp_no: st.no, burp_votes: st.haha + st.no };
+      } });
+    const env = { SALT: "switch-test-salt-padded-to-32-chars-xx", TOTAL_STRIPS: "17699",
+      DB: { prepare: stmt, batch: async (ss) => ss.map((x) => ({ meta: { changes: run(x.sql, x.a) } })) } };
+    const vote = async (choice, anon, ip) => JSON.parse(await (await W.handleVote(
+      { headers: { get: (h) => (h === "cf-connecting-ip" ? ip : null) }, json: async () => ({ strip_id: 5, choice, anon_id: anon }) }, env)).text());
+    const a = await vote("haha", "anonSWITCH1", "192.0.2.1");
+    t("switch: first vote counts", a.ok && !a.duplicate && st.haha === 1 && st.no === 0);
+    const b = await vote("no", "anonSWITCH1", "192.0.2.1");
+    t("switch: other choice moves the vote", b.changed === true && st.haha === 0 && st.no === 1 && b.strip.no === 1);
+    const c = await vote("no", "anonSWITCH1", "192.0.2.1");
+    t("switch: same choice again is a duplicate", c.duplicate === true && c.choice === "no" && st.no === 1);
+    const d = await vote("haha", "anonSWITCH1", "192.0.2.1");
+    t("switch: can switch back", d.changed === true && st.haha === 1 && st.no === 0);
+    const e = await vote("no", "anonOTHER22", "192.0.2.1");
+    t("switch: new anon_id from same IP still blocked", e.duplicate === true && st.haha === 1 && st.no === 0);
+    // A vote stored before the choice column existed cannot be switched.
+    for (const [k, v] of st.dedup) if (v === "haha") st.dedup.set(k, null);
+    const f = await vote("no", "anonSWITCH1", "192.0.2.1");
+    t("switch: legacy vote (no stored choice) is left alone", f.duplicate === true && /before/.test(f.message) && st.haha === 1);
+    const cs = fs.readFileSync(path.join(ROOT, "assets", "js", "voting-client.js"), "utf8");
+    t("client: switch is server-only, never queued", /function changeBurp/.test(cs) && /changeFailed/.test(cs) && !/changeBurp[\s\S]{0,1600}KEY_DOESITBURP/.test(cs));
+  }
+
+  // /migrate: fixed D1 query count, shared dedup with /vote, no double votes.
+  {
+    const tmp = path.join(os.tmpdir(), "burp-votes-migrate.mjs");
+    fs.copyFileSync(path.join(ROOT, "worker", "src", "index.js"), tmp);
+    const W = await import(pathToFileURL(tmp).href);
+    const mkDb = () => {
+      const st = { calls: 0, dedup: new Set(), mig: new Set(), haha: 0, no: 0, wins: 0 };
+      const stmt = (sql) => ({ sql, args: [], bind(...a) { this.args = a; return this; },
+        async all() { st.calls++; return { results: this.args.map((d) => ({ id: 1 + (Number(d.slice(8)) || 0), strip_date: d })) }; },
+        async run() { st.calls++; return { meta: { changes: 0 } }; } });
+      const exec = (s) => {
+        if (/INTO migrated_votes/.test(s.sql)) { const k = s.args[0] + s.args[1]; const c = st.mig.has(k) ? 0 : 1; st.mig.add(k); return c; }
+        if (/INTO vote_dedup/.test(s.sql)) { const c = st.dedup.has(s.args[0]) ? 0 : 1; st.dedup.add(s.args[0]); return c; }
+        if (/burp_haha = burp_haha/.test(s.sql)) st.haha++;
+        if (/burp_no = burp_no/.test(s.sql)) st.no++;
+        if (/wins = wins/.test(s.sql)) st.wins++;
+        return 1;
+      };
+      return { st, env: { SALT: "migrate-test-salt-padded-to-32-chars-xx", TOTAL_STRIPS: "17699",
+        DB: { prepare: stmt, batch: async (ss) => { st.calls++; return ss.map((s) => ({ meta: { changes: exec(s) } })); } } } };
+    };
+    const req = (body, ip) => ({ headers: { get: (h) => (h === "cf-connecting-ip" ? ip : null) }, json: async () => body });
+    const items = [];
+    for (let i = 1; i <= 150; i++) items.push({ kind: "burp", choice: "haha", strip_id: i });
+    for (let i = 1; i <= 50; i++) items.push({ kind: "duel", winner: 1000 + i, loser: 2000 + i });
+    const db = mkDb();
+    const r1 = JSON.parse(await (await W.handleMigrate(req({ anon_id: "anonAAAA1", items }, "198.51.100.1"), db.env)).text());
+    t("migrate: 200 items imported", r1.ok && r1.imported === 200);
+    t("migrate: <=4 D1 calls for 200 items (free plan limit 50)", db.st.calls <= 4);
+    const r2 = JSON.parse(await (await W.handleMigrate(req({ anon_id: "anonBBBB2", items }, "198.51.100.1"), db.env)).text());
+    t("migrate: rotated anon_id from same IP imports nothing", r2.ok && r2.imported === 0 && db.st.haha === 150);
+    const both = [{ kind: "burp", choice: "haha", strip_id: 7000 }, { kind: "burp", choice: "no", strip_id: 7000 }];
+    const r3 = JSON.parse(await (await W.handleMigrate(req({ anon_id: "anonCCCC3", items: both }, "198.51.100.9"), db.env)).text());
+    t("migrate: haha+no on same strip counts once", r3.imported === 1 && r3.rejected === 1 && db.st.no === 0);
+    const dates = [{ kind: "burp", choice: "no", date: "2020-01-05" }, { kind: "burp", choice: "no", date: "2020-01-06" }];
+    const before = db.st.calls;
+    const r4 = JSON.parse(await (await W.handleMigrate(req({ anon_id: "anonDDDD4", items: dates }, "198.51.100.10"), db.env)).text());
+    t("migrate: dates resolved in one query", r4.imported === 2 && db.st.calls - before <= 4);
+    let threw = false;
+    try { await W.signDuelToken({ SALT: "short" }, 1, 2, 9); } catch (e) { threw = /SALT/.test(e.message); }
+    t("salt: short SALT refuses to sign duel tokens", threw);
+  }
+
   // Load the REAL worker source as an ES module (copied to .mjs so Node does
   // not demand a package.json "type"). Exercises the actual deployed logic:
   // CORS allowlist, duel-token signing/expiry/replay-jti, salted IP dedup.
@@ -422,7 +517,7 @@ function pendingOf(sb) {
     const tmp = path.join(os.tmpdir(), "burp-votes-under-test.mjs");
     fs.copyFileSync(path.join(ROOT, "worker", "src", "index.js"), tmp);
     const W = await import(pathToFileURL(tmp).href);
-    const env0 = { SALT: "testsalt", TOTAL_STRIPS: "17699" };
+    const env0 = { SALT: "testsalt-padded-to-32-chars-minimum-xx", TOTAL_STRIPS: "17699" };
     const nowSec = Math.floor(Date.now() / 1000);
 
     // CORS origin allowlist
@@ -446,7 +541,7 @@ function pendingOf(sb) {
     // must NOT verify.
     t("duel: unnormalized (idB,idA) fails (callers normalize to lo:hi)", (await W.verifyDuelToken(env0, token, 900, 5, nowSec)) === false);
     t("duel: different pair fails signature", (await W.verifyDuelToken(env0, token, 5, 901, nowSec)) === false);
-    t("duel: wrong salt fails", (await W.verifyDuelToken({ SALT: "othersalt" }, token, 5, 900, nowSec)) === false);
+    t("duel: wrong salt fails", (await W.verifyDuelToken({ SALT: "othersalt-padded-to-32-chars-minimum-xx" }, token, 5, 900, nowSec)) === false);
     const expired = await W.signDuelToken(env0, 5, 900, nowSec - 1);
     t("duel: expired token rejected", (await W.verifyDuelToken(env0, expired, 5, 900, nowSec)) === false);
     // Deterministic tamper: swap the second-to-last hex digit for a DIFFERENT
@@ -471,7 +566,7 @@ function pendingOf(sb) {
     t("dedup: deterministic for same salt+ip+strip", (await key(env0.SALT, ipA, 42)) === k1);
     t("dedup: different IP -> different key (per-user limit holds)", (await key(env0.SALT, ipB, 42)) !== k1);
     t("dedup: different strip -> different key", (await key(env0.SALT, ipA, 43)) !== k1);
-    t("dedup: different salt -> different key", (await key("othersalt", ipA, 42)) !== k1);
+    t("dedup: different salt -> different key", (await key("othersalt-padded-to-32-chars-minimum-xx", ipA, 42)) !== k1);
     t("dedup: raw IP never appears in the key", k1.indexOf(ipA) === -1);
 
     // quota classifier still maps D1 quota messages to the 503 path
@@ -502,7 +597,7 @@ function pendingOf(sb) {
         },
       };
       const req = { headers: { get: (h) => (h === "cf-connecting-ip" ? "203.0.113.7" : null) } };
-      const resp = await W.applyDuel({ SALT: "testsalt", DB: fakeDb }, req, {}, { ok: true, value: 5 }, { ok: true, value: 9 }, nowSec, "jti0000000000aa");
+      const resp = await W.applyDuel({ SALT: "testsalt-padded-to-32-chars-minimum-xx", DB: fakeDb }, req, {}, { ok: true, value: 5 }, { ok: true, value: 9 }, nowSec, "jti0000000000aa");
       const data = await resp.json();
       t("quota: duel write failure -> 503 DAILY_QUOTA_REACHED", resp.status === 503 && data.code === "DAILY_QUOTA_REACHED");
       t("quota: claimed dedup keys released on write failure", !!releasedSql && /^DELETE FROM vote_dedup WHERE dedup_key IN/.test(releasedSql) && releasedArgs.length === 3);
@@ -517,7 +612,7 @@ function pendingOf(sb) {
     const tmp = path.join(os.tmpdir(), "burp-votes-health.mjs");
     fs.copyFileSync(path.join(ROOT, "worker", "src", "index.js"), tmp);
     const W = await import(pathToFileURL(tmp).href);
-    const mkEnv = (dbPrepare) => ({ DB: { prepare: dbPrepare }, TOTAL_STRIPS: "17699", SALT: "health-test-salt" });
+    const mkEnv = (dbPrepare) => ({ DB: { prepare: dbPrepare }, TOTAL_STRIPS: "17699", SALT: "health-test-salt-padded-to-32-chars-minimum-xx" });
     // handleHealth logs structured errors on DB failure; keep test output clean.
     const realErr = console.error;
     console.error = () => {};
@@ -527,7 +622,7 @@ function pendingOf(sb) {
     t("health: 200 when D1 answers SELECT 1", okRes.status === 200);
     t("health: ok=true + db=connected", okBody.ok === true && okBody.db === "connected");
     t("health: reports quotaRemaining field", Object.prototype.hasOwnProperty.call(okBody, "quotaRemaining"));
-    t("health: leaks no secrets", okBody.SALT === undefined && JSON.stringify(okBody).indexOf("health-test-salt") === -1);
+    t("health: leaks no secrets", okBody.SALT === undefined && JSON.stringify(okBody).indexOf("health-test-salt-padded-to-32-chars-minimum-xx") === -1);
 
     const badRes = await W.handleHealth(mkEnv(() => ({ first: async () => { throw new Error("D1 unavailable"); } })));
     const badBody = JSON.parse(await badRes.text());
@@ -573,7 +668,7 @@ function pendingOf(sb) {
       return {
         state,
         env: {
-          SALT: "cas-test-salt", TOTAL_STRIPS: "17699",
+          SALT: "cas-test-salt-padded-to-32-chars-minimum-xx", TOTAL_STRIPS: "17699",
           DB: {
             prepare: (sql) => stmt(sql),
             batch: async (stmts) => {
@@ -827,7 +922,7 @@ function pendingOf(sb) {
         return days.length > 0 && days.every((a) => a.startsWith('id="' + ym + "-"));
       }));
     }
-    t("migrate counts votes, not statements", /applied = applyGroups\.length/.test(wk));
+    t("migrate counts votes, not statements", /applied\+\+/.test(wk) && !/applied = applyStmts\.length/.test(wk));
     t("board/duel SQL selects haha+no columns",
       (wk.match(/SELECT id, strip_date, burp_haha, burp_no, burp_votes/g) || []).length >= 4);
     t("pair card reads stripView haha/no names",
@@ -848,7 +943,7 @@ function pendingOf(sb) {
     const stmt = { all: async () => ({ results: [] }), first: async () => null, run: async () => ({ meta: { changes: 1 } }) };
     stmt.bind = () => stmt;
     const mockEnv = {
-      SALT: "testsalt", TOTAL_STRIPS: "17699",
+      SALT: "testsalt-padded-to-32-chars-minimum-xx", TOTAL_STRIPS: "17699",
       DB: { prepare: (sql) => { sqlSeen.push(sql); return stmt; } },
     };
     if (!globalThis.caches) globalThis.caches = { default: { match: async () => null, put: async () => {} } };

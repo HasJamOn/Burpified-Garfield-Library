@@ -102,9 +102,14 @@ END;
 -- Anti-spam dedup. dedup_key = SHA-256(SALT || IP || strip_id || YYYY-MM-DD)
 -- computed in the Worker; the raw IP is never stored. One vote per IP per
 -- strip per day. expires_at = unix seconds, TTL 24h; pruned probabilistically.
+-- choice: "haha"/"no" on a burp vote's voter row so the voter can switch it
+-- later (POST /vote with the other choice). NULL for IP/duel/token rows and
+-- for votes cast before the column existed. Existing databases: run
+-- worker/migrations/0002_vote_dedup_choice.sql once.
 CREATE TABLE IF NOT EXISTS vote_dedup (
   dedup_key  TEXT    PRIMARY KEY,
-  expires_at INTEGER NOT NULL
+  expires_at INTEGER NOT NULL,
+  choice     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_vote_dedup_expires ON vote_dedup(expires_at);
 

@@ -10,6 +10,7 @@
  *   GET  /leaderboard?type=burp|elo|haha|no   top 50, edge-cached 60s
  *   GET  /stats              Vote Breakdown Bar counters (1-row read, no-store)
  *   POST /vote               {strip_id|date, choice:"haha"|"no", website, anon_id?}
+ *                            (a repeat vote with the other choice switches it: {changed:true})
  *   POST /duel               {winner_id|winner_date, loser_id|loser_date, duel_token, website, anon_id?}
  *   POST /voted              {anon_id, ids:[...]}  -> which ids this user already voted on
  *   POST /migrate            {anon_id, items:[...]}  <=200 items per call
@@ -254,12 +255,17 @@ async function ipDedupKey(env, ip, stripId) {
 // {state:"ok", keys} | {state:"duplicate", which} | {state:"quota"}.
 // On "ok", `keys` lists the dedup rows THIS request inserted, so a later
 // write failure can release them (see releaseDedupKeys).
-async function claimDedup(env, voterKey, ipKey, nowSec, voterExp, tokenKey) {
+// voterChoice ("haha"/"no", burp votes only) is stored on the voter row so a
+// later /vote with the other choice can switch it (see switchBurpVote).
+async function claimDedup(env, voterKey, ipKey, nowSec, voterExp, tokenKey, voterChoice) {
   const ipExp = Math.min(nowSec + IP_DEDUP_TTL_SECONDS, voterExp);
   const keys = [voterKey, ipKey];
   const stmts = [
-    env.DB.prepare("INSERT OR IGNORE INTO vote_dedup (dedup_key, expires_at) VALUES (?, ?)")
-      .bind(voterKey, voterExp),
+    voterChoice
+      ? env.DB.prepare("INSERT OR IGNORE INTO vote_dedup (dedup_key, expires_at, choice) VALUES (?, ?, ?)")
+        .bind(voterKey, voterExp, voterChoice)
+      : env.DB.prepare("INSERT OR IGNORE INTO vote_dedup (dedup_key, expires_at) VALUES (?, ?)")
+        .bind(voterKey, voterExp),
     env.DB.prepare("INSERT OR IGNORE INTO vote_dedup (dedup_key, expires_at) VALUES (?, ?)")
       .bind(ipKey, ipExp),
   ];
@@ -341,6 +347,9 @@ function timingSafeEqualBytes(a, b) {
 }
 
 async function hmacKey(env) {
+  if (String(env.SALT || "").length < 32) {
+    throw new Error("SALT secret missing or too short");
+  }
   return crypto.subtle.importKey(
     "raw", enc.encode(String(env.SALT || "")),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]
@@ -415,11 +424,15 @@ async function handleVote(request, env) {
   try {
     // Claim the voter key AND the 24h IP key FIRST, on their own: a duplicate
     // must return before any counter is touched (a batch would apply it too).
-    const claim = await claimDedup(env, voterKey, ipKey, nowSec, voterExp);
+    const claim = await claimDedup(env, voterKey, ipKey, nowSec, voterExp, null, choice);
     if (claim.state === "quota") return quotaResponse(env, claim.err);
+    if (claim.state === "duplicate" && claim.which === "voter") {
+      // Same voter, same strip: this is a change of mind if the choice differs.
+      return switchBurpVote(env, stripId, voterKey, choice);
+    }
     if (claim.state === "duplicate") {
       return json(
-        { ok: true, duplicate: true, message: claim.which === "ip" ? "You already voted for this strip from this connection today." : "You already voted for this strip." },
+        { ok: true, duplicate: true, message: "You already voted for this strip from this connection today." },
         200, env
       );
     }
@@ -447,6 +460,44 @@ async function handleVote(request, env) {
     }
     throw err;
   }
+}
+
+// Move an existing burp vote to the other choice. Both statements are guarded
+// by the voter row's stored choice and run in one D1 batch (one transaction),
+// so the tally moves exactly once even if two change requests race: the
+// loser of the race matches 0 rows in both statements. Votes cast before the
+// choice column existed (choice IS NULL) can't be switched - we don't know
+// which counter to take the vote back from.
+async function switchBurpVote(env, stripId, voterKey, choice) {
+  const from = choice === "haha" ? "no" : "haha";
+  const res = await env.DB.batch([
+    env.DB.prepare(
+      (choice === "haha"
+        ? "UPDATE strips SET burp_haha = burp_haha + 1, burp_no = burp_no - 1"
+        : "UPDATE strips SET burp_no = burp_no + 1, burp_haha = burp_haha - 1") +
+      " WHERE id = ? AND EXISTS (SELECT 1 FROM vote_dedup WHERE dedup_key = ? AND choice = ?)"
+    ).bind(stripId, voterKey, from),
+    env.DB.prepare("UPDATE vote_dedup SET choice = ? WHERE dedup_key = ? AND choice = ?")
+      .bind(choice, voterKey, from),
+  ]);
+  const switched = res[1] && res[1].meta && res[1].meta.changes === 1;
+  if (!switched) {
+    const prev = await env.DB.prepare("SELECT choice FROM vote_dedup WHERE dedup_key = ?").bind(voterKey).first();
+    const same = prev && prev.choice === choice;
+    return json(
+      {
+        ok: true, duplicate: true, choice: prev ? prev.choice || null : null,
+        message: same
+          ? "You already voted " + (choice === "haha" ? "Haha" : "No") + " for this strip."
+          : "This vote was cast before vote changes were possible, so it can't be changed.",
+      },
+      200, env
+    );
+  }
+  const row = await env.DB.prepare(
+    "SELECT id, strip_date, burp_haha, burp_no, burp_votes FROM strips WHERE id = ?"
+  ).bind(stripId).first();
+  return json({ ok: true, changed: true, choice, strip: row ? stripView(row) : { id: stripId } }, 200, env);
 }
 
 async function handleDuel(request, env) {
@@ -607,6 +658,9 @@ async function applyDuel(env, request, body, wRes, lRes, nowSec, duelJti) {
   }
 }
 
+// D1 cost is fixed regardless of item count (Workers free plan: 50 D1
+// queries per invocation): <=1 date-lookup query, 1 migrated_votes claim
+// batch, 1 dedup claim batch, 1 apply batch (+ cleanup only on quota).
 async function handleMigrate(request, env) {
   const body = await readJson(request);
   if (!body) return badRequest("body must be a JSON object", env);
@@ -622,108 +676,136 @@ async function handleMigrate(request, env) {
     return badRequest("max " + MIGRATE_MAX_ITEMS + " items per request", env);
   }
 
+  const total = parseInt(env.TOTAL_STRIPS, 10) || 17699;
   const nowSec = Math.floor(Date.now() / 1000);
-  const stmts = [];
-  const rejected = [];
-  // Parallel arrays mapping each claim statement back to its item: `claimed`
-  // (the batch results) is indexed by POSITION IN stmts, which diverges from
-  // the item index as soon as one item is rejected - see the apply loop below.
-  const stmtItem = [];
-  const stmtKeys = [];
-  // Strip ids resolved in phase 1, reused in phase 2: re-resolving there
-  // doubled the D1 row reads for every imported vote.
-  const resolvedAt = [];
-  let accepted = 0;
+  const voterExp = nowSec + DEDUP_TTL_SECONDS;
+  const ipExp = Math.min(nowSec + IP_DEDUP_TTL_SECONDS, voterExp);
+  const ip = clientIp(request);
+  const isDate = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
 
-  for (let i = 0; i < body.items.length; i++) {
-    const it = body.items[i];
-    if (!it || typeof it !== "object") { rejected.push(i); continue; }
-    let itemKey = null;
-
-    if (it.kind === "burp" && (it.choice === "haha" || it.choice === "no")) {
-      const r = await resolveStripId(env, it.date !== undefined ? it.date : it.strip_id);
-      if (!r.ok) { rejected.push(i); continue; }
-      itemKey = "burp:" + r.value + ":" + it.choice;
-      resolvedAt[i] = { id: r.value };
-    } else if (it.kind === "duel") {
-      const wr = await resolveStripId(env, it.winner !== undefined ? it.winner : it.winner_date);
-      const lr = await resolveStripId(env, it.loser !== undefined ? it.loser : it.loser_date);
-      if (!wr.ok || !lr.ok || wr.value === lr.value) { rejected.push(i); continue; }
-      itemKey = "duel:" + Math.min(wr.value, lr.value) + ":" + Math.max(wr.value, lr.value);
-      resolvedAt[i] = { w: wr.value, l: lr.value };
-    } else {
-      rejected.push(i);
-      continue;
-    }
-
-    stmts.push(
-      env.DB.prepare("INSERT OR IGNORE INTO migrated_votes (anon_id, item_key, strip_id, created_at) VALUES (?, ?, ?, ?)")
-        .bind(anonId, itemKey, null, nowSec)
-    );
-    stmtItem.push(i);
-    stmtKeys.push(itemKey);
-    accepted++;
-  }
-
-  // Two-phase batch: first claim the item keys (dedup), then apply only the
-  // ones this call actually claimed. Re-importing the same file = no double.
   try {
-    const claimed = await env.DB.batch(stmts);
-    // Only apply votes for items THIS call claimed (INSERT OR IGNORE with
-    // changes===1); re-importing the same file claims nothing and applies
-    // nothing, so counts can never double. Statements are grouped per item so
-    // `imported` counts imported VOTES, not SQL statements (a duel is one
-    // vote but two statements).
-    const applyGroups = [];
-    const claimedKeys = [];
-    // Iterate over CLAIM STATEMENTS, not item indices: a rejected item pushes
-    // no statement, so item index i and claimed[i] point at different votes -
-    // the old loop silently skipped every claim after the first rejection and
-    // those votes were lost permanently (the migrated_votes row was already
-    // committed, so a re-import could never re-claim it either).
-    for (let s = 0; s < stmtItem.length; s++) {
-      const i = stmtItem[s];
-      const it = body.items[i];
-      if (!claimed[s] || !claimed[s].meta || claimed[s].meta.changes !== 1) continue;
-      claimedKeys.push(stmtKeys[s]);
-      const res = resolvedAt[i];
-      if (!res) continue;
-      if (it.kind === "burp") {
-        applyGroups.push([
-          it.choice === "haha"
-            ? env.DB.prepare("UPDATE strips SET burp_haha = burp_haha + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(res.id)
-            : env.DB.prepare("UPDATE strips SET burp_no = burp_no + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(res.id)
-        ]);
-      } else {
-        applyGroups.push([
-          env.DB.prepare("UPDATE strips SET wins = wins + 1, elo = MIN(3000, elo + 8) WHERE id = ?").bind(res.w),
-          env.DB.prepare("UPDATE strips SET losses = losses + 1, elo = MAX(100, elo - 8) WHERE id = ?").bind(res.l)
-        ]);
+    // Phase 0: resolve every date in ONE query (was one query per item).
+    const dates = new Set();
+    for (const it of body.items) {
+      if (!it || typeof it !== "object") continue;
+      for (const v of [it.date, it.strip_id, it.winner, it.winner_date, it.loser, it.loser_date]) {
+        if (isDate(v)) dates.add(v);
       }
     }
+    const dateToId = {};
+    if (dates.size) {
+      const list = [...dates];
+      const { results } = await env.DB.prepare(
+        "SELECT id, strip_date FROM strips WHERE strip_date IN (" + list.map(() => "?").join(",") + ")"
+      ).bind(...list).all();
+      for (const r of results) dateToId[r.strip_date] = r.id;
+    }
+    const resolve = (v) => {
+      if (isDate(v)) return dateToId[v] || null;
+      const n = typeof v === "number" ? v : (typeof v === "string" && /^\d+$/.test(v) ? parseInt(v, 10) : NaN);
+      return Number.isInteger(n) && n >= 1 && n <= total ? n : null;
+    };
+
+    // Validate items; one vote per strip (burp) or matchup (duel) per call.
+    const rejected = [];
+    const items = []; // {i, itemKey, burp:{id,choice} | duel:{w,l}}
+    const seen = new Set();
+    for (let i = 0; i < body.items.length; i++) {
+      const it = body.items[i];
+      let entry = null;
+      if (it && typeof it === "object" && it.kind === "burp" && (it.choice === "haha" || it.choice === "no")) {
+        const id = resolve(it.date !== undefined ? it.date : it.strip_id);
+        if (id) entry = { i, itemKey: "burp:" + id, burp: { id, choice: it.choice } };
+      } else if (it && typeof it === "object" && it.kind === "duel") {
+        const w = resolve(it.winner !== undefined ? it.winner : it.winner_date);
+        const l = resolve(it.loser !== undefined ? it.loser : it.loser_date);
+        if (w && l && w !== l) entry = { i, itemKey: "duel:" + Math.min(w, l) + ":" + Math.max(w, l), duel: { w, l } };
+      }
+      if (!entry || seen.has(entry.itemKey)) { rejected.push(i); continue; }
+      seen.add(entry.itemKey);
+      items.push(entry);
+    }
+    if (!items.length) return json({ ok: true, imported: 0, rejected: rejected.length }, 200, env);
+
+    // Phase 1: claim migrated_votes item keys (re-importing a file = no-op).
+    const claimedMig = await env.DB.batch(items.map((e) =>
+      env.DB.prepare("INSERT OR IGNORE INTO migrated_votes (anon_id, item_key, strip_id, created_at) VALUES (?, ?, ?, ?)")
+        .bind(anonId, e.itemKey, null, nowSec)
+    ));
+    const fresh = items.filter((e, s) => claimedMig[s] && claimedMig[s].meta && claimedMig[s].meta.changes === 1);
+    const migKeys = fresh.map((e) => e.itemKey);
+    if (!fresh.length) return json({ ok: true, imported: 0, rejected: rejected.length }, 200, env);
+
+    // Phase 2: claim the SAME voter + 24h IP dedup keys /vote and /duel use,
+    // for every fresh item, in ONE batch (2 statements per item).
+    const salt = String(env.SALT || "");
+    const dedupStmts = [];
+    const dedupKeys = [];
+    for (const e of fresh) {
+      let vk, ik;
+      if (e.burp) {
+        vk = await voterDedupKey(env, "a:" + anonId, e.burp.id);
+        ik = await ipDedupKey(env, ip, e.burp.id);
+      } else {
+        const lo = Math.min(e.duel.w, e.duel.l), hi = Math.max(e.duel.w, e.duel.l);
+        vk = await sha256Hex(salt + "|a:" + anonId + "|duel|" + lo + "-" + hi);
+        ik = await sha256Hex(salt + "|i:" + ip + "|duel|" + lo + "-" + hi);
+      }
+      dedupKeys.push(vk, ik);
+      dedupStmts.push(
+        e.burp
+          ? env.DB.prepare("INSERT OR IGNORE INTO vote_dedup (dedup_key, expires_at, choice) VALUES (?, ?, ?)").bind(vk, voterExp, e.burp.choice)
+          : env.DB.prepare("INSERT OR IGNORE INTO vote_dedup (dedup_key, expires_at) VALUES (?, ?)").bind(vk, voterExp),
+        env.DB.prepare("INSERT OR IGNORE INTO vote_dedup (dedup_key, expires_at) VALUES (?, ?)").bind(ik, ipExp)
+      );
+    }
+    const releaseAll = async (keysWeInserted) => {
+      await releaseDedupKeys(env, keysWeInserted);
+      try {
+        await env.DB.prepare(
+          "DELETE FROM migrated_votes WHERE anon_id = ? AND item_key IN (" + migKeys.map(() => "?").join(",") + ")"
+        ).bind(anonId, ...migKeys).run();
+      } catch (e) { /* best effort - the client retries either way */ }
+    };
+    let dedupRes;
+    try {
+      dedupRes = await env.DB.batch(dedupStmts);
+    } catch (err) {
+      // D1 batches are atomic: nothing from phase 2 was written.
+      if (isQuotaError(err)) { await releaseAll([]); return quotaResponse(env, err); }
+      throw err;
+    }
+    const changed = (r) => (r && r.meta && typeof r.meta.changes === "number" ? r.meta.changes : 1);
+    const inserted = []; // dedup keys THIS call created (for quota release)
     const applyStmts = [];
-    for (const g of applyGroups) applyStmts.push(...g);
     let applied = 0;
+    fresh.forEach((e, k) => {
+      const vOk = changed(dedupRes[2 * k]) === 1;
+      const iOk = changed(dedupRes[2 * k + 1]) === 1;
+      if (vOk) inserted.push(dedupKeys[2 * k]);
+      if (iOk) inserted.push(dedupKeys[2 * k + 1]);
+      if (!vOk || !iOk) return; // already voted (by this voter or this IP today)
+      applied++;
+      if (e.burp) {
+        applyStmts.push(e.burp.choice === "haha"
+          ? env.DB.prepare("UPDATE strips SET burp_haha = burp_haha + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(e.burp.id)
+          : env.DB.prepare("UPDATE strips SET burp_no = burp_no + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(e.burp.id));
+      } else {
+        applyStmts.push(
+          env.DB.prepare("UPDATE strips SET wins = wins + 1, elo = MIN(3000, elo + 8) WHERE id = ?").bind(e.duel.w),
+          env.DB.prepare("UPDATE strips SET losses = losses + 1, elo = MAX(100, elo - 8) WHERE id = ?").bind(e.duel.l)
+        );
+      }
+    });
+
+    // Phase 3: apply counted votes in ONE batch.
     if (applyStmts.length) {
       try {
         await env.DB.batch(applyStmts);
       } catch (err) {
-        if (isQuotaError(err)) {
-          // Phase 1 already committed the item-key claims. If the apply batch
-          // dies on quota, those votes are claimed but never counted - and a
-          // retry re-import can't re-claim them (INSERT OR IGNORE). Release
-          // exactly the claims made here so the client's next /migrate can
-          // import them again after the quota reset.
-          try {
-            await env.DB.prepare(
-              "DELETE FROM migrated_votes WHERE anon_id = ? AND item_key IN (" + claimedKeys.map(() => "?").join(",") + ")"
-            ).bind(anonId, ...claimedKeys).run();
-          } catch (e) { /* best effort - the client retries either way */ }
-          return quotaResponse(env, err);
-        }
+        if (isQuotaError(err)) { await releaseAll(inserted); return quotaResponse(env, err); }
         throw err;
       }
-      applied = applyGroups.length;
     }
     return json({ ok: true, imported: applied, rejected: rejected.length }, 200, env);
   } catch (err) {
@@ -912,11 +994,14 @@ async function handleVoted(request, env) {
     }
     if (!keys.length) return json({ ok: true, voted: [] }, 200, env);
     const { results } = await env.DB.prepare(
-      "SELECT dedup_key FROM vote_dedup WHERE dedup_key IN (" + keys.map(() => "?").join(",") + ")"
+      "SELECT dedup_key, choice FROM vote_dedup WHERE dedup_key IN (" + keys.map(() => "?").join(",") + ")"
     ).bind(...keys).all();
-    const hit = new Set(results.map((r) => r.dedup_key));
+    const hit = new Map(results.map((r) => [r.dedup_key, r.choice || null]));
     const voted = keyToDate.filter((d, i) => hit.has(keys[i]));
-    return json({ ok: true, voted }, 200, env);
+    // choices: id -> "haha" | "no" | null (null = cast before choices were stored)
+    const choices = {};
+    keyToDate.forEach((d, i) => { if (hit.has(keys[i])) choices[d] = hit.get(keys[i]); });
+    return json({ ok: true, voted, choices }, 200, env);
   } catch (err) {
     if (isQuotaError(err)) return quotaResponse(env, err);
     throw err;
@@ -1066,4 +1151,4 @@ export default {
 
 // Named exports for the unit tests in scripts/test_burp_logic.js (the Workers
 // runtime ignores them; the default export is the entrypoint).
-export { resolveCorsOrigin, signDuelToken, verifyDuelToken, sha256Hex, isQuotaError, handleHealth, applyDuel, handleLeaderboard, handleDuelPair, handleStats };
+export { handleMigrate, handleVote, resolveCorsOrigin, signDuelToken, verifyDuelToken, sha256Hex, isQuotaError, handleHealth, applyDuel, handleLeaderboard, handleDuelPair, handleStats };

@@ -507,13 +507,15 @@
     if (no !== null) el.setAttribute("data-no", no);
     el.setAttribute("data-rated", myChoice || note ? "1" : "0");
     var ha = el.querySelector(".ha"), nb = el.querySelector(".no");
-    var locked = !!myChoice || !!note;
+    // Own known choice: the picked button is locked, the other one switches
+    // the vote. Unknown server-held vote (`note`): both locked.
     [ha, nb].forEach(function (b) {
       if (!b) return;
+      var picked = myChoice === "haha" ? b === ha : myChoice === "no" ? b === nb : false;
+      var locked = !!note || picked;
       b.disabled = locked;
       b.style.opacity = locked ? "0.55" : "";
-      b.title = note || (locked ? "You already voted for this strip - one vote per strip." : "");
-      var picked = myChoice === "haha" ? b === ha : myChoice === "no" ? b === nb : false;
+      b.title = note || (picked ? "Your vote" : myChoice ? "Change your vote to " + (b === ha ? "Haha" : "No") : "");
       b.style.boxShadow = picked ? "inset 0 0 0 2px rgba(255,255,255,.85)" : "";
     });
   }
@@ -530,7 +532,11 @@
   function voteBurp(date, choice) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) return Promise.resolve({ ok: false });
     var vm = votedMap();
-    if (vm[date]) return Promise.resolve({ ok: false, duplicate: true, silent: true });
+    var prev = vm[date];
+    if (prev === choice || prev === "server" || (prev && prev !== "haha" && prev !== "no")) {
+      return Promise.resolve({ ok: false, duplicate: true, silent: true });
+    }
+    if (prev) return changeBurp(date, prev, choice);
     return post("/vote", { strip_id: date, choice: choice }).then(function (r) {
       var d = (r && r.data) || {};
       if (r.status === 200 && d.ok && !d.duplicate) {
@@ -590,6 +596,43 @@
     });
   }
 
+  // Switch this browser's vote on one strip (Haha <-> No). Server-only: a
+  // change is never queued, because the local-first queue only knows how to
+  // ADD votes and would count the switch as a second vote. On failure the
+  // previous choice stays and the visitor is told to try again.
+  function changeBurp(date, prev, choice) {
+    var vm = votedMap();
+    return post("/vote", { strip_id: date, choice: choice }).then(function (r) {
+      var d = (r && r.data) || {};
+      if (r.status === 200 && d.ok && d.changed) {
+        vm[date] = choice; writeJSON(KEY_VOTED, vm);
+        sessionVoted[date] = true;
+        var c = countsOf(d.strip);
+        var res = { ok: true, changed: true, date: date, haha: c.haha, no: c.no, choice: choice };
+        emit("burp:voted", res);
+        return res;
+      }
+      if (r.status === 200 && d.ok && d.duplicate) {
+        // No switch happened; trust the server's record of our choice.
+        var known = d.choice === "haha" || d.choice === "no" ? d.choice : null;
+        vm[date] = known || "server"; writeJSON(KEY_VOTED, vm);
+        return fetchStripCounts(date).catch(function () { return { haha: null, no: null }; }).then(function (c) {
+          return { ok: true, duplicate: true, date: date, haha: c.haha, no: c.no, choice: known, message: d.message };
+        });
+      }
+      throw { status: r.status, data: d };
+    }).catch(function (err) {
+      if (err && err.ok) return err;
+      var code = err && err.data && err.data.code;
+      showBanner(code === "RATE_LIMITED"
+        ? "\u23f3 <b>Slow down!</b> Too many votes from your connection &mdash; try changing your vote again in a minute."
+        : code === "DAILY_QUOTA_REACHED"
+          ? "\ud83d\udedf <b>Global vote limit reached for today.</b> Vote changes work again after 00:00 UTC (" + nextUtcMidnightLocal() + " your time)."
+          : "\u26a0\ufe0f <b>Couldn't change your vote.</b> Your earlier vote still counts &mdash; try again in a moment.");
+      return Promise.reject({ changeFailed: true, haha: null, no: null, choice: prev });
+    });
+  }
+
   // Bind every .burp[data-id] widget on the page: paint local state first,
   // wire the two buttons to the server-first flow, and (month pages) repaint
   // from shared counts as soon as they land.
@@ -624,14 +667,15 @@
 
   function widgetClick(el, choice) {
     var date = el.getAttribute("data-id");
-    if (votedMap()[date]) return;
+    var prev = votedMap()[date];
+    if (prev && (prev === choice || (prev !== "haha" && prev !== "no"))) return;
     var ha = el.querySelector(".ha"), nb = el.querySelector(".no");
     if (ha) ha.disabled = true;
     if (nb) nb.disabled = true; // in-flight guard against double clicks
     // Instant echo: bump the last painted counts by one the moment the click
     // lands so the visitor sees acknowledgement before the Worker answers;
     // the server's reply (or the queue's optimistic value) replaces it after.
-    if (el.getAttribute("data-rated") !== "1") {
+    if (!prev && el.getAttribute("data-rated") !== "1") {
       var eh = (parseInt(el.getAttribute("data-haha"), 10) || 0) + (choice === "haha" ? 1 : 0);
       var en = (parseInt(el.getAttribute("data-no"), 10) || 0) + (choice === "no" ? 1 : 0);
       var spE = el.querySelector(".burp-tally");
@@ -640,10 +684,16 @@
       el.setAttribute("data-no", en);
     }
     voteBurp(date, choice).then(function (res) {
-      paintBurp(el, res.haha, res.no, res.choice || myChoiceOf(votedMap()[date]),
-        res.duplicate ? "This strip already has your vote." : null);
-      if (res.duplicate) showBanner("\u2139\ufe0f You already voted for this strip - one vote per strip.");
+      var mine = res.choice || myChoiceOf(votedMap()[date]);
+      paintBurp(el, res.haha, res.no, mine,
+        res.duplicate && !mine ? "This strip already has your vote." : null);
+      if (res.duplicate) showBanner("\u2139\ufe0f " + escapeHtml(res.message || "You already voted for this strip - one vote per strip."));
     }).catch(function (res) {
+      // A failed switch keeps the earlier vote: repaint from what's on screen.
+      if (res && res.changeFailed) {
+        paintBurp(el, parseInt(el.getAttribute("data-haha"), 10) || 0, parseInt(el.getAttribute("data-no"), 10) || 0, res.choice);
+        return;
+      }
       paintBurp(el, res.haha, res.no, res.choice);
     });
   }
