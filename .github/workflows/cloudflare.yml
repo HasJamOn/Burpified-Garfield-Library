@@ -1,0 +1,182 @@
+# Manual Cloudflare operations, run from the Actions tab (or `gh workflow run`).
+# Needs two repository secrets, which only the repo owner can see:
+#   CLOUDFLARE_API_TOKEN   Workers Scripts:Edit, D1:Edit, Workers R2 Storage:Edit
+#   CLOUDFLARE_ACCOUNT_ID
+# Everything here stays on Cloudflare's and GitHub's free tiers.
+#
+# PUBLIC LOGS: this repo is public, so every line this workflow prints is
+# public. Nothing may print an R2 object key or the token: storage keys stay
+# inside the runner (which is discarded) and in D1.
+name: Cloudflare
+
+on:
+  workflow_dispatch:
+    inputs:
+      step:
+        description: "What to run"
+        required: true
+        type: choice
+        options:
+          - deploy-worker        # D1 migration (if not applied yet) + Worker deploy + smoke test
+          - upload-images        # R2 bucket + free r2.dev URL + upload strips + record keys in D1
+          - purge-pruned-images  # delete R2 objects of strips pruned since the upload
+
+concurrency:
+  group: cloudflare
+  cancel-in-progress: false
+
+env:
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+  WORKER_URL: https://burp-votes.yourmasterskell.workers.dev
+  WRANGLER: npx --yes wrangler@4
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check secrets
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::Add the CLOUDFLARE_API_TOKEN repository secret first"; exit 1; }
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || { echo "::error::Add the CLOUDFLARE_ACCOUNT_ID repository secret first"; exit 1; }
+
+      # Only the upload needs the strip art; other steps skip the PNG download.
+      - uses: actions/checkout@v4
+        if: inputs.step == 'upload-images'
+      - uses: actions/checkout@v4
+        if: inputs.step != 'upload-images'
+        with:
+          sparse-checkout: |
+            /*
+            !/archive/*/strips/
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # ------------------------------------------------------------ deploy-worker
+      - name: D1 migration 0003 (skipped if already applied)
+        if: inputs.step == 'deploy-worker'
+        working-directory: worker
+        run: |
+          cols=$($WRANGLER d1 execute burp-votes --remote --json --command "SELECT name FROM pragma_table_info('strips')")
+          if echo "$cols" | grep -q '"status"'; then
+            echo "migration 0003 already applied"
+          else
+            $WRANGLER d1 execute burp-votes --remote --file migrations/0003_strip_status_pruning.sql
+          fi
+          $WRANGLER d1 execute burp-votes --remote --json --command \
+            "SELECT status, COUNT(*) AS n FROM strips GROUP BY status" | python -c "import json,sys; print({r['status']: r['n'] for r in json.load(sys.stdin)[0]['results']})"
+
+      - name: Deploy Worker
+        if: inputs.step == 'deploy-worker'
+        working-directory: worker
+        run: $WRANGLER deploy
+
+      - name: Smoke-test the live Worker
+        if: inputs.step == 'deploy-worker'
+        run: |
+          set -e
+          sleep 5
+          curl -fsS "$WORKER_URL/health" | tee /dev/stderr | grep -q '"db":"connected"'
+          curl -fsS "$WORKER_URL/stats" | python -c "
+          import json,sys; b=json.load(sys.stdin)['breakdown']
+          assert 'pruned' in b, 'no pruned bucket'
+          s=b['haha_wins']+b['no_wins']+b['unvoted']+b['tied']+b['pruned']
+          assert s==b['total'], (s,b)
+          print('stats ok', b)"
+          curl -fsS "$WORKER_URL/queue" | python -c "
+          import json,sys; d=json.load(sys.stdin); assert d['ok'], d
+          assert d.get('empty') or d['strip']['status']=='pending', d
+          print('queue ok:', 'empty' if d.get('empty') else d['strip']['date'])"
+          curl -fsS "$WORKER_URL/strips" | python -c "
+          import json,sys; d=json.load(sys.stdin); assert d['ok'] and all(s['status']=='approved' for s in d['strips'])
+          print('gallery ok:', len(d['strips']), 'approved on page 1')"
+          curl -fsS "$WORKER_URL/month/1990-05" | python -c "
+          import json,sys; d=json.load(sys.stdin); assert d['ok'] and all('status' in s for s in d['strips'])
+          assert all(s['image'] is None for s in d['strips'] if s['status']=='pruned')
+          print('month ok:', len(d['strips']), 'strips')"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$WORKER_URL/admin/prune")
+          [ "$code" = "404" ] && echo "admin route hidden without token"
+
+      # ------------------------------------------------------------ R2 credentials
+      # R2's S3 API accepts an API token as credentials: access key = token id,
+      # secret = SHA-256 of the token. Derived in-runner and masked.
+      - name: R2 credentials from the API token
+        if: inputs.step != 'deploy-worker'
+        run: |
+          set -e
+          id=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://api.cloudflare.com/client/v4/user/tokens/verify | python -c "import json,sys; print(json.load(sys.stdin)['result']['id'])" 2>/dev/null || true)
+          if [ -z "$id" ]; then
+            id=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/tokens/verify" | python -c "import json,sys; print(json.load(sys.stdin)['result']['id'])")
+          fi
+          secret=$(printf '%s' "$CLOUDFLARE_API_TOKEN" | sha256sum | cut -d' ' -f1)
+          echo "::add-mask::$id"
+          echo "::add-mask::$secret"
+          {
+            echo "R2_ACCOUNT_ID=$CLOUDFLARE_ACCOUNT_ID"
+            echo "R2_ACCESS_KEY_ID=$id"
+            echo "R2_SECRET_ACCESS_KEY=$secret"
+          } >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------ upload-images
+      - name: Bucket + free r2.dev public URL
+        if: inputs.step == 'upload-images'
+        working-directory: worker
+        run: |
+          $WRANGLER r2 bucket create burp-strips 2>&1 | grep -v -i "already exists" || true
+          $WRANGLER r2 bucket dev-url enable burp-strips --force 2>&1 | tail -3
+          url=$($WRANGLER r2 bucket dev-url get burp-strips 2>&1 | grep -o 'https://pub-[a-z0-9]*\.r2\.dev' | head -1)
+          [ -n "$url" ] || { echo "::error::could not read the r2.dev URL"; exit 1; }
+          echo "IMAGE_BASE=$url" >> "$GITHUB_ENV"
+          echo "### Image base URL: $url" >> "$GITHUB_STEP_SUMMARY"
+          echo "r2.dev URL: $url"
+
+      - name: Size check (R2 free tier is 10 GB)
+        if: inputs.step == 'upload-images'
+        run: |
+          bytes=$(find archive -path '*/strips/*.png' -printf '%s\n' | awk '{s+=$1} END {print s}')
+          count=$(find archive -path '*/strips/*.png' | wc -l)
+          echo "$count strips, $((bytes/1024/1024)) MB"
+          echo "Strips: $count, $((bytes/1024/1024)) MB" >> "$GITHUB_STEP_SUMMARY"
+          [ "$bytes" -lt 9000000000 ] || { echo "::error::over 9 GB - would leave the free tier"; exit 1; }
+
+      - name: Upload strips + record keys in D1
+        if: inputs.step == 'upload-images'
+        run: |
+          pip install -q boto3 pillow
+          python scripts/migrate_images_to_r2.py --apply --quiet-keys
+          rm -f worker/.r2_keys.json worker/.r2_keys.tmp; rm -rf worker/.r2_image_keys
+
+      - name: Verify a few uploads are publicly reachable
+        if: inputs.step == 'upload-images'
+        working-directory: worker
+        run: |
+          set -e
+          # pick 3 live strips that now have a key; print only their dates
+          rows=$($WRANGLER d1 execute burp-votes --remote --json --command \
+            "SELECT strip_date, image_key FROM strips WHERE image_key IS NOT NULL AND status != 'pruned' ORDER BY RANDOM() LIMIT 3")
+          echo "$rows" | python -c "
+          import json,sys,urllib.request,os
+          rows=json.load(sys.stdin)[0]['results']; base=os.environ['IMAGE_BASE'].rstrip('/')
+          assert len(rows)==3, 'keys not recorded'
+          for r in rows:
+              with urllib.request.urlopen(base+'/'+r['image_key']) as resp:
+                  assert resp.status==200 and resp.headers.get('content-type','').startswith('image/png')
+              print('reachable:', r['strip_date'])"
+          total=$($WRANGLER d1 execute burp-votes --remote --json --command \
+            "SELECT COUNT(*) AS n FROM strips WHERE image_key IS NOT NULL" | python -c "import json,sys; print(json.load(sys.stdin)[0]['results'][0]['n'])")
+          echo "strips with an R2 key: $total" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------ purge-pruned-images
+      - name: Delete R2 objects of pruned strips
+        if: inputs.step == 'purge-pruned-images'
+        run: |
+          pip install -q boto3
+          python scripts/migrate_images_to_r2.py --purge-pruned
