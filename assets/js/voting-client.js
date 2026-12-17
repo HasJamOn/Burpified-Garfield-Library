@@ -433,6 +433,7 @@
       var vm = votedMap();
       d.strips.forEach(function (s) {
         if (s.status === "pruned") { markPruned(s.date); return; }
+        fillR2Image(s);
         var el = document.querySelector('.burp[data-id="' + s.date + '"]');
         if (!el) return;
         paintBurp(el, s.haha || 0, s.no || 0, myChoiceOf(vm[s.date]));
@@ -463,6 +464,7 @@
     // No is orange: red is reserved for "pruned" across the site.
     ".burp .no{background:#d97706;}",
     ".strip.burp-pruned{opacity:.9;}",
+    ".burp-r2-note{margin:.4rem 0;font-style:italic;opacity:.75;}",
     ".strip.burp-pruned .burp-pruned-note{margin:.6rem 0;padding:1.1rem 1rem;border:2px dashed #b00;border-radius:8px;color:#b00;font-weight:600;text-align:center;}",
     ".strip.burp-pruned .burp-pruned-note small{display:block;margin-top:.3rem;font-weight:400;opacity:.8;}",
     ".strip.burp-pruned .burp-pruned-note a{color:inherit;}",
@@ -567,6 +569,27 @@
     note.innerHTML = (justNow ? "\ud83d\uddd1\ufe0f Your vote just pruned this strip." : "\ud83d\uddd1\ufe0f Pruned by the community.") +
       "<small>" + escapeHtml(date) + " is gone for good. <a href=\"" + EXPERIMENT_URL + "\">How pruning works</a></small>";
     box.appendChild(note);
+  }
+
+  // Month pages built after the R2 move carry <img data-r2="DATE"> with no
+  // src: the address comes only from the Worker's /month reply, which gives
+  // none for a pruned strip. Strips still in the repo keep their static src.
+  function fillR2Image(s) {
+    if (!s || !s.image || !document.querySelector) return;
+    var img = document.querySelector('img[data-r2="' + s.date + '"]');
+    if (img && !img.getAttribute("src")) img.setAttribute("src", s.image);
+  }
+
+  function r2Unavailable() {
+    if (!document.querySelectorAll) return;
+    Array.prototype.forEach.call(document.querySelectorAll("img[data-r2]:not([src])"), function (img) {
+      if (img.getAttribute("data-r2-note")) return;
+      img.setAttribute("data-r2-note", "1");
+      var n = document.createElement("p");
+      n.className = "burp-r2-note";
+      n.textContent = "Image unavailable right now - the voting service could not be reached.";
+      if (img.parentNode) img.parentNode.insertBefore(n, img.nextSibling);
+    });
   }
 
   // First visit: tell people the archive is a shrinking experiment before
@@ -739,6 +762,7 @@
       var vmx = votedMap();
       d.strips.forEach(function (s) {
         if (s.status === "pruned") { markPruned(s.date); return; }
+        fillR2Image(s);
         var el = document.querySelector('.burp[data-id="' + s.date + '"]');
         if (!el) return;
         // Skip dates voted this session: their widget already shows the
@@ -746,7 +770,7 @@
         if (sessionVoted[s.date]) return;
         paintBurp(el, s.haha || 0, s.no || 0, myChoiceOf(vmx[s.date]), vmx[s.date] === "server" ? "You already voted for this strip." : null);
       });
-    }).catch(function () {});
+    }).catch(function () { r2Unavailable(); });
   }
 
   function widgetClick(el, choice) {

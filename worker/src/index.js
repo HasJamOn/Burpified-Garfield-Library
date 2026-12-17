@@ -211,9 +211,10 @@ function expectedScore(ra, rb) {
 // DELETE ... LIMIT is not standard SQLite, so bound via rowid subquery.
 function maybePruneDedup(env, nowSec) {
   if (Math.random() >= PRUNE_PROBABILITY) return null;
+  // Returns the prepared statement (NOT .run()): every caller adds it to a
+  // D1 batch, which only accepts statements - a promise there throws.
   return env.DB.prepare("DELETE FROM vote_dedup WHERE rowid IN (SELECT rowid FROM vote_dedup WHERE expires_at < ? LIMIT ?)")
-    .bind(nowSec, PRUNE_LIMIT)
-    .run();
+    .bind(nowSec, PRUNE_LIMIT);
 }
 
 async function enforceRateLimit(env, request) {
@@ -393,7 +394,9 @@ async function verifyDuelToken(env, token, idA, idB, nowSec) {
   return ok ? { ok: true, jti } : false;
 }
 
-function stripView(row) {
+// env is optional: with it, a row carrying image_key gets its public R2 URL
+// as `image` (null while the art is still served from the repo).
+function stripView(row, env) {
   return {
     id: row.id,
     date: row.strip_date,
@@ -404,6 +407,7 @@ function stripView(row) {
     wins: row.wins,
     losses: row.losses,
     status: row.status,
+    image: env ? imageUrl(env, row) : undefined,
   };
 }
 
@@ -415,7 +419,7 @@ const QUEUE_SKIP_MAX = 20;
 // IMAGE_BASE configured). null = the page serves it from the repo path.
 function imageUrl(env, row) {
   const base = String((env && env.IMAGE_BASE) || "");
-  if (!row || !row.image_key || !base) return null;
+  if (!row || !row.image_key || !base || row.status === "pruned") return null;
   return base.replace(/\/+$/, "") + "/" + row.image_key;
 }
 
@@ -525,7 +529,7 @@ async function handleVote(request, env) {
       "SELECT id, strip_date, burp_haha, burp_no, burp_votes, status FROM strips WHERE id = ?"
     ).bind(stripId).first();
     afterPrune(env, ctx, row);
-    return json({ ok: true, strip: row ? stripView(row) : { id: stripId } }, 200, env);
+    return json({ ok: true, strip: row ? stripView(row, env) : { id: stripId } }, 200, env);
   } catch (err) {
     if (isQuotaError(err)) {
       // Free the dedup slot this request claimed so the client's queued
@@ -576,7 +580,7 @@ async function switchBurpVote(env, stripId, voterKey, choice, ctx) {
     "SELECT id, strip_date, burp_haha, burp_no, burp_votes, status FROM strips WHERE id = ?"
   ).bind(stripId).first();
   afterPrune(env, ctx, row);
-  return json({ ok: true, changed: true, choice, strip: row ? stripView(row) : { id: stripId } }, 200, env);
+  return json({ ok: true, changed: true, choice, strip: row ? stripView(row, env) : { id: stripId } }, 200, env);
 }
 
 async function handleDuel(request, env) {
@@ -907,7 +911,7 @@ async function pickLiveStrip(env, startId, excludeId, cols) {
 async function handleDuelPair(env) {
   const total = parseInt(env.TOTAL_STRIPS, 10) || 17699;
   const nowSec = Math.floor(Date.now() / 1000);
-  const COLS = "id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses, status";
+  const COLS = "id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses, status, image_key";
   // Two random starting points; pruned strips never enter a bout.
   const first = await pickLiveStrip(env, Math.floor(Math.random() * total) + 1, 0, COLS);
   const second = first ? await pickLiveStrip(env, Math.floor(Math.random() * total) + 1, first.id, COLS) : null;
@@ -919,7 +923,7 @@ async function handleDuelPair(env) {
   const hi = Math.max(first.id, second.id);
   const duelToken = await signDuelToken(env, lo, hi, nowSec + DUEL_TOKEN_TTL_SECONDS);
   return json(
-    { ok: true, pair: results.map(stripView), duel_token: duelToken, duel_token_expires_in: DUEL_TOKEN_TTL_SECONDS },
+    { ok: true, pair: results.map((r) => stripView(r, env)), duel_token: duelToken, duel_token_expires_in: DUEL_TOKEN_TTL_SECONDS },
     200, env
   );
 }
@@ -929,10 +933,10 @@ async function handleVotes(env, idRaw) {
   if (!resolved.ok) return badRequest(resolved.message, env);
   try {
     const row = await env.DB.prepare(
-      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses, status FROM strips WHERE id = ?"
+      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses, status, image_key FROM strips WHERE id = ?"
     ).bind(resolved.value).first();
     if (!row) return json({ ok: false, code: "NOT_FOUND", message: "no such strip" }, 404, env);
-    return json({ ok: true, strip: stripView(row) }, 200, env);
+    return json({ ok: true, strip: stripView(row, env) }, 200, env);
   } catch (err) {
     if (isQuotaError(err)) {
       return quotaResponse(env, err, "The shared service hit its daily row limit. Tallies refresh after 00:00 UTC.");
@@ -973,7 +977,7 @@ async function handleLeaderboard(request, env, url) {
   // over that small subset - there is no index on burp_haha/burp_no and none
   // is needed at this scale.
   // Pruned strips are gone: they never appear on a board.
-  const SELECT_COLS = "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses, status FROM strips";
+  const SELECT_COLS = "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses, status, image_key FROM strips";
   const LIVE = " AND status != 'pruned'";
   const sql =
     type === "elo"
@@ -985,7 +989,7 @@ async function handleLeaderboard(request, env, url) {
           : SELECT_COLS + " WHERE burp_votes > 0" + LIVE + " ORDER BY burp_votes DESC, strip_date ASC LIMIT 50";
   try {
     const { results } = await env.DB.prepare(sql).all();
-    const body = JSON.stringify({ ok: true, type, board: results.map(stripView) });
+    const body = JSON.stringify({ ok: true, type, board: results.map((r) => stripView(r, env)) });
     const headers = new Headers(JSON_HEADERS);
     for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);
     headers.set("cache-control", "public, max-age=60");
@@ -1019,12 +1023,13 @@ async function handleMonth(request, env, ym) {
   }
   try {
     const { results } = await env.DB.prepare(
-      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, status FROM strips WHERE strip_date LIKE ? ORDER BY strip_date"
+      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, status, image_key FROM strips WHERE strip_date LIKE ? ORDER BY strip_date"
     ).bind(ym + "-%").all();
     // status lets the month page hide strips the community has pruned.
     const body = JSON.stringify({
       ok: true, month: ym,
-      strips: results.map((r) => ({ id: r.id, date: r.strip_date, haha: r.burp_haha, no: r.burp_no, votes: r.burp_votes, status: r.status })),
+      // image: the strip's R2 URL, or null (pruned, or art still in the repo).
+      strips: results.map((r) => ({ id: r.id, date: r.strip_date, haha: r.burp_haha, no: r.burp_no, votes: r.burp_votes, status: r.status, image: r.status === "pruned" ? null : imageUrl(env, r) })),
     });
     const headers = new Headers(JSON_HEADERS);
     for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);
@@ -1195,7 +1200,7 @@ async function handleQueue(env, url) {
       return json({ ok: true, empty: true, message: "The Review Queue is empty - every strip has been judged." }, 200, env,
         { "cache-control": "no-store" });
     }
-    return json({ ok: true, strip: Object.assign(stripView(row), { image: imageUrl(env, row) }) }, 200, env,
+    return json({ ok: true, strip: stripView(row, env) }, 200, env,
       { "cache-control": "no-store" });
   } catch (err) {
     if (isQuotaError(err)) {
@@ -1225,7 +1230,7 @@ async function handleStrips(request, env, url) {
       " WHERE status = 'approved' ORDER BY burp_haha DESC, burp_votes DESC, strip_date ASC LIMIT ? OFFSET ?"
     ).bind(GALLERY_PAGE_SIZE + 1, (page - 1) * GALLERY_PAGE_SIZE).all();
     const more = results.length > GALLERY_PAGE_SIZE;
-    const rows = results.slice(0, GALLERY_PAGE_SIZE).map((r) => Object.assign(stripView(r), { image: imageUrl(env, r) }));
+    const rows = results.slice(0, GALLERY_PAGE_SIZE).map((r) => stripView(r, env));
     const body = JSON.stringify({ ok: true, page, more, strips: rows });
     const headers = new Headers(JSON_HEADERS);
     for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);

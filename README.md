@@ -158,12 +158,49 @@ openssl rand -hex 24 | npx wrangler secret put ADMIN_TOKEN   # optional, for /ad
 npx wrangler deploy
 ```
 
-**Images still live in this repo**, so a pruned strip's PNG is still
-reachable by direct URL and in git history. Once the art is moved to an R2
-bucket (with unguessable `strips.image_key` names) and the `STRIPS` binding in
-`wrangler.toml` is enabled, the Worker deletes a strip's image the moment it
-is pruned. That move, the month-page image URLs and the git-history purge are
-a separate, reviewed step.
+### Moving the images to R2
+
+Until this is done, a pruned strip's PNG is still reachable by direct URL and
+in git history. After it, the art lives in an R2 bucket under random keys,
+pages get image addresses only from the Worker (never for a pruned strip), and
+the Worker deletes a strip's image the moment it is pruned.
+
+Free tier fit: R2 includes 10 GB storage and free egress; one upload per strip
+is far inside the monthly operation allowance.
+
+1. **Bucket + token.** `npx wrangler r2 bucket create burp-strips`, then an R2
+   API token with Object Read & Write on that bucket. Give the bucket public
+   access through a custom domain (recommended) or its `r2.dev` URL (rate
+   limited - fine for testing only).
+2. **Upload** (images checked out, from the repo root):
+   ```bash
+   pip install boto3 pillow
+   export R2_ACCOUNT_ID=... R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=...
+   python scripts/migrate_images_to_r2.py --dry-run   # writes archive/strips_manifest.json
+   python scripts/migrate_images_to_r2.py --apply     # upload + record keys in D1
+   ```
+   Already-pruned strips are never uploaded. Resumable: re-run after a failure.
+   `worker/.r2_keys.json` (gitignored) maps dates to keys - delete it once
+   `--apply` has succeeded.
+3. **Worker.** In `worker/wrangler.toml` set `IMAGE_BASE` to the bucket's
+   public URL and uncomment the `[[r2_buckets]]` `STRIPS` block, then
+   `npx wrangler deploy`.
+4. **Pages.** Delete the PNGs and regenerate:
+   ```bash
+   git rm -r --cached -q archive/*/strips && rm -rf archive/*/strips
+   python recreate_garfield_archive.py --output-dir archive --rebuild-index
+   git add archive/strips_manifest.json archive && git commit -m "Serve strip art from R2"
+   ```
+   Month pages now carry `<img data-r2="DATE">` with no address; the browser
+   fills it from `/month`. Check a few month pages and Burp vs. Burp before
+   going on.
+5. **History** (cannot be undone): `scripts/purge_strip_history.sh` rewrites
+   all history without the PNGs in a separate mirror clone and force-pushes
+   only after you type the repo name. Then re-clone everywhere and ask GitHub
+   Support to purge cached views.
+
+Afterwards, `POST /admin/purge-images` (Bearer `ADMIN_TOKEN`) deletes any
+pruned strip's object that a failed delete left behind.
 
 ## License
 

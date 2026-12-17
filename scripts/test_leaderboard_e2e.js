@@ -225,6 +225,32 @@ function makeDb(file) {
     b2s.haha_wins + b2s.no_wins + b2s.unvoted + b2s.tied + b2s.pruned === b2s.total);
   delete env.STRIPS;
 
+
+  // ---------------------------------------------------------- R2 image URLs
+  // Pages get image addresses ONLY from the Worker, and never for a pruned strip.
+  env.IMAGE_BASE = "https://img.example/";
+  d1._db.prepare("UPDATE strips SET image_key = 'k-live-2.png' WHERE id = 2").run();
+  d1._db.prepare("UPDATE strips SET image_key = 'k-dead-10.png' WHERE id = 10").run(); // pruned, key not yet purged
+  const v2 = await call("GET", "/votes/2026-12-02");
+  t("/votes gives a live strip its R2 URL", v2.data.strip.image === "https://img.example/k-live-2.png");
+  const v10 = await call("GET", "/votes/2026-11-10");
+  t("/votes never gives a pruned strip an image", v10.data.strip.status === "pruned" && v10.data.strip.image === null);
+  const m11 = await call("GET", "/month/2026-11");
+  t("/month never gives a pruned strip an image", m11.data.strips.find((r) => r.date === "2026-11-10").image === null);
+  const m12 = await call("GET", "/month/2026-12");
+  t("/month carries live R2 URLs", m12.data.strips.find((r) => r.date === "2026-12-02").image === "https://img.example/k-live-2.png");
+  const noImg = m12.data.strips.find((r) => r.date === "2026-12-03");
+  t("/month: no key -> image null (art still in repo)", noImg.image === null);
+  const lbImg = await call("GET", "/leaderboard?type=burp");
+  t("boards carry the image field", lbImg.data.board.some((r) => r.image === "https://img.example/k-live-2.png"));
+  // purge sweeps pruned keys left behind
+  const del2 = [];
+  env.STRIPS = { delete: async (k) => { del2.push(...[].concat(k)); } };
+  const pr = await W.purgePrunedImages(env, 100);
+  t("purge deletes leftover pruned objects only", pr.deleted === 1 && del2.length === 1 && del2[0] === "k-dead-10.png");
+  t("live strip keeps its key", d1._db.prepare("SELECT image_key FROM strips WHERE id = 2").get().image_key === "k-live-2.png");
+  delete env.STRIPS; delete env.IMAGE_BASE;
+
   console.log("leaderboard e2e: " + pass + " passed, " + fail + " failed");
   process.exit(fail ? 1 : 0);
 })().catch((e) => { console.error("e2e harness error:", e); process.exit(1); });

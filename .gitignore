@@ -38,3 +38,10 @@ oauth_url.txt
 *.secret*
 .env*
 *.env
+
+# R2 image move (scripts/migrate_images_to_r2.py): date -> storage key map and
+# the generated key SQL. Anyone with these can fetch strips straight from the
+# bucket - never commit; delete once the keys are in D1.
+worker/.r2_keys.json
+worker/.r2_keys.tmp
+worker/.r2_image_keys/

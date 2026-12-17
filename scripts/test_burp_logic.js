@@ -358,8 +358,12 @@ function pendingOf(sb) {
   // archive/ (burp.html's own directory), which is what the browser loads.
   {
     const burpSrc = fs.readFileSync(path.join(ROOT, "archive", "burp.html"), "utf8");
-    const fn = burpSrc.match(/function srcOf\(date\)\s*\{[^}]+\}/);
-    t("burp.html still defines srcOf(date)", !!fn);
+    const fn = burpSrc.match(/function srcOf\(date, img\)\s*\{[^}]+\}/);
+    t("burp.html still defines srcOf(date, img)", !!fn);
+    if (fn) {
+      const c2 = {}; vm.runInNewContext(fn + "\nthis.srcOf = srcOf;", c2);
+      t("srcOf prefers the Worker R2 URL when given", c2.srcOf("2002-07-24", "https://img.example/k.png") === "https://img.example/k.png");
+    }
     if (fn) {
       const ctx = {};
       vm.runInNewContext(fn + "\nthis.srcOf = srcOf;", ctx);
@@ -371,12 +375,22 @@ function pendingOf(sb) {
       // cards + lightbox + full-size link all go through srcOf
       // renderCard now arms each card image through armImage(i, url) (decode/
       // onerror-gated voting); the URL must still come from srcOf(s.date).
-      t("img src wired through srcOf", /armImage\(i, srcOf\(s\.date\)\)/.test(burpSrc) && /img\.src = url/.test(burpSrc));
-      t("full-size href wired through srcOf", /\$\("full" \+ i\)\.href = srcOf\(s\.date\)/.test(burpSrc));
+      t("img src wired through srcOf", /armImage\(i, srcOf\(s\.date, s\.image\)\)/.test(burpSrc) && /img\.src = url/.test(burpSrc));
+      t("full-size href wired through srcOf", /\$\("full" \+ i\)\.href = srcOf\(s\.date, s\.image\)/.test(burpSrc));
       // every strip file on disk must be reachable at the path srcOf builds
       const archiveDir = path.join(ROOT, "archive");
       let dates = 0, missing = 0, firstMissing = "";
-      for (const y of fs.readdirSync(archiveDir)) {
+      // After the R2 move the PNGs leave the repo: the manifest (dates +
+      // sizes only) is then the corpus, and images come from the Worker.
+      const manifestPath = path.join(archiveDir, "strips_manifest.json");
+      const manifest = fs.existsSync(manifestPath) ? JSON.parse(fs.readFileSync(manifestPath, "utf8")).strips || {} : null;
+      if (manifest) {
+        const md = Object.keys(manifest).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+        dates = md.length;
+        t("manifest entries carry [width, height] only", md.every((d) => Array.isArray(manifest[d]) && manifest[d].length === 2 &&
+          manifest[d].every((n) => Number.isInteger(n) && n > 0)));
+      }
+      for (const y of manifest ? [] : fs.readdirSync(archiveDir)) {
         if (!/^[0-9]{4}$/.test(y)) continue;
         const sdir = path.join(archiveDir, y, "strips");
         if (!fs.existsSync(sdir)) { t("year dir " + y + " has strips/", false); continue; }
@@ -882,7 +896,7 @@ function pendingOf(sb) {
     const gen = fs.readFileSync(path.join(ROOT, "build_burp_page.py"), "utf8");
     const page = fs.readFileSync(path.join(ROOT, "archive", "burp.html"), "utf8");
     const monthSrc = fs.readFileSync(path.join(ROOT, "archive", "2000", "2000-11.html"), "utf8");
-    t("worker leaderboard returns board[]", /board: results\.map\(stripView\)/.test(wk));
+    t("worker leaderboard returns board[]", /board: results\.map\(\(r\) => stripView\(r, env\)\)/.test(wk));
     t("worker boards tie-break deterministically",
       /ORDER BY burp_votes DESC, strip_date ASC/.test(wk) &&
       /ORDER BY elo DESC, wins DESC, strip_date ASC/.test(wk));
