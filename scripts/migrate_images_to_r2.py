@@ -82,7 +82,7 @@ def write_manifest(files: dict[str, Path]) -> None:
 
 
 def wrangler_json(sql: str) -> list[dict]:
-    cmd = ["npx", "wrangler", "d1", "execute", DB_NAME, "--remote", "--json", "--command", sql]
+    cmd = ["npx", "--yes", "wrangler@4", "d1", "execute", DB_NAME, "--remote", "--json", "--command", sql]
     res = subprocess.run(cmd, cwd=ROOT / "worker", capture_output=True, text=True, check=True)
     data = json.loads(res.stdout)
     return data[0]["results"] if data else []
@@ -173,13 +173,39 @@ def write_sql(keys: dict[str, dict], skip: set[str]) -> list[Path]:
     return paths
 
 
-def apply_sql(paths: list[Path]) -> None:
+def apply_sql(paths: list[Path], quiet: bool = False) -> None:
+    # quiet: wrangler's output can echo statements (which hold storage keys);
+    # in public CI logs only a pass/fail line per file is printed.
     for p in paths:
-        subprocess.run(
-            ["npx", "wrangler", "d1", "execute", DB_NAME, "--remote", "--file", str(p)],
-            cwd=ROOT / "worker", check=True,
+        res = subprocess.run(
+            ["npx", "--yes", "wrangler@4", "d1", "execute", DB_NAME, "--remote", "--yes", "--file", str(p)],
+            cwd=ROOT / "worker", capture_output=quiet, text=True,
         )
+        if res.returncode != 0:
+            sys.exit(f"applying {p.name} failed (exit {res.returncode})" + ("" if quiet else ""))
         print(f"applied {p.name}")
+
+
+def purge_pruned(bucket: str) -> None:
+    """Delete R2 objects of strips that were pruned after their upload and
+    still hold an image_key (the Worker deletes on prune once STRIPS is bound;
+    this sweeps anything from before that). Prints dates only."""
+    rows = wrangler_json(
+        "SELECT strip_date, image_key FROM strips WHERE status = 'pruned' AND image_key IS NOT NULL"
+    )
+    if not rows:
+        print("purge: nothing to delete")
+        return
+    client = s3_client()
+    for i in range(0, len(rows), 1000):
+        chunk = rows[i:i + 1000]
+        client.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": r["image_key"]} for r in chunk], "Quiet": True})
+    dates = [r["strip_date"] for r in rows if DATE_RE.match(r["strip_date"])]
+    for i in range(0, len(dates), 200):
+        part = dates[i:i + 200]
+        wrangler_json("UPDATE strips SET image_key = NULL WHERE status = 'pruned' AND strip_date IN (" +
+                      ",".join("'%s'" % d for d in part) + ")")
+    print(f"purge: deleted {len(rows)} pruned strip image(s)")
 
 
 def main() -> None:
@@ -188,12 +214,21 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--dry-run", action="store_true", help="manifest + counts only, no upload")
     ap.add_argument("--apply", action="store_true", help="also write the keys to D1 with wrangler")
+    ap.add_argument("--quiet-keys", action="store_true",
+                    help="never let wrangler output (which can echo keys) reach the log - for public CI")
+    ap.add_argument("--purge-pruned", action="store_true",
+                    help="only delete R2 objects of pruned strips that still hold a key, then exit")
     ap.add_argument("--no-pruned-check", action="store_true",
                     help="don't ask D1 for pruned strips (uploads them too; purge them afterwards)")
     args = ap.parse_args()
 
+    if args.purge_pruned:
+        purge_pruned(args.bucket)
+        return
+
     files = strip_files()
-    if len(files) < 17000 and not args.dry_run:
+    min_strips = int(os.environ.get("MIGRATE_MIN_STRIPS", "17000"))  # guard against a partial checkout
+    if len(files) < min_strips and not args.dry_run:
         sys.exit(f"only {len(files)} PNGs found under archive/*/strips - run with the images checked out")
     write_manifest(files)
     skip = set() if args.no_pruned_check else pruned_dates()
@@ -203,7 +238,7 @@ def main() -> None:
     keys = upload(files, skip, args.bucket, args.workers)
     paths = write_sql(keys, skip)
     if args.apply:
-        apply_sql(paths)
+        apply_sql(paths, quiet=args.quiet_keys)
         print("done. Next: set IMAGE_BASE + the STRIPS binding in worker/wrangler.toml and deploy.")
     else:
         print("review the SQL, then re-run with --apply (uploads are skipped on re-runs).")
