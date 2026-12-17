@@ -154,6 +154,16 @@ jobs:
           python scripts/migrate_images_to_r2.py --apply --quiet-keys
           rm -f worker/.r2_keys.json worker/.r2_keys.tmp; rm -rf worker/.r2_image_keys
 
+      # The manifest holds dates + pixel sizes only (no keys): safe to publish,
+      # and the page generator needs it once the PNGs leave the repo.
+      - name: Keep the strip manifest
+        if: inputs.step == 'upload-images'
+        uses: actions/upload-artifact@v4
+        with:
+          name: strips-manifest
+          path: archive/strips_manifest.json
+          retention-days: 30
+
       - name: Verify a few uploads are publicly reachable
         if: inputs.step == 'upload-images'
         working-directory: worker
