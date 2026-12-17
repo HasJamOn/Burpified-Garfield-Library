@@ -1,0 +1,91 @@
+# Daily: delete the art of strips the community has pruned.
+# D1 (via the Worker's database) decides what is pruned; this removes those
+# PNGs from the repo, rebuilds the archive pages and commits, so GitHub Pages
+# stops serving them. Free: GitHub Actions on a public repo + the existing
+# CLOUDFLARE_API_TOKEN secret (read-only use of D1 here). No payment method,
+# no new accounts. Not a voting time limit: it only acts on strips the votes
+# have ALREADY pruned.
+#
+# Deleted files remain in git history; removing them from history is the
+# separate, manual scripts/purge_strip_history.sh.
+name: Prune sync
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # daily, 03:17 UTC
+  workflow_dispatch: {}
+
+concurrency:
+  group: prune-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER: npx --yes wrangler@4
+    steps:
+      - name: Check token (+ find the account if no CLOUDFLARE_ACCOUNT_ID secret)
+        run: |
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::Add the CLOUDFLARE_API_TOKEN repository secret first"; exit 1; }
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            ids=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts?per_page=50" \
+              | python3 -c "import json,sys; print(' '.join(a['id'] for a in json.load(sys.stdin).get('result') or []))")
+            [ "$(echo $ids | wc -w)" = "1" ] || { echo "::error::add a CLOUDFLARE_ACCOUNT_ID repository secret"; exit 1; }
+            echo "CLOUDFLARE_ACCOUNT_ID=$ids" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pruned strips from D1
+        working-directory: worker
+        run: |
+          $WRANGLER d1 execute burp-votes --remote --json \
+            --command "SELECT strip_date FROM strips WHERE status = 'pruned' ORDER BY strip_date" > ../pruned.json
+          python3 -c "import json; print(sum(len(b['results']) for b in json.load(open('../pruned.json'))), 'pruned in D1')"
+
+      - name: Delete their images
+        id: del
+        run: |
+          python scripts/sync_pruned_deletions.py --dates-json pruned.json
+          rm -f pruned.json
+
+      - name: Rebuild pages + run the test suite
+        if: steps.del.outputs.deleted != '0'
+        run: |
+          pip install -q pillow numpy
+          python recreate_garfield_archive.py --output-dir archive --rebuild-index
+          python build_burp_page.py
+          node scripts/test_burp_logic.js
+          node scripts/test_leaderboard_e2e.js
+          python scripts/test_panel_fit.py
+          diff -u _headers archive/_headers
+
+      - name: Commit + push
+        if: steps.del.outputs.deleted != '0'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A archive
+          n=$(git diff --cached --name-only --diff-filter=D -- 'archive/*/strips/*.png' | wc -l)
+          git commit -q -m "Prune sync: delete $n community-pruned strip image(s)"
+          git push
+          echo "Deleted $n pruned strip image(s)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Nothing to do
+        if: steps.del.outputs.deleted == '0'
+        run: echo "No newly pruned strips" >> "$GITHUB_STEP_SUMMARY"

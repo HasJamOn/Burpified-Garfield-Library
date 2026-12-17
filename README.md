@@ -158,7 +158,22 @@ openssl rand -hex 24 | npx wrangler secret put ADMIN_TOKEN   # optional, for /ad
 npx wrangler deploy
 ```
 
-### Moving the images to R2
+### Prune sync (live): deleting pruned art for free
+
+`.github/workflows/prune-sync.yml` runs daily (and on demand from the
+Actions tab). It reads the pruned strips from D1, deletes their PNGs from
+`archive/*/strips/` (plus any month page left empty), rebuilds the pages, runs
+the test suite and commits. GitHub Pages then stops serving those files, so a
+pruned strip's direct link returns 404. It uses only GitHub Actions (free on a
+public repo) and the `CLOUDFLARE_API_TOKEN` repo secret - no payment method.
+Deleted files remain in git history until `scripts/purge_strip_history.sh` is
+run (manual, cannot be undone).
+
+### Moving the images to R2 (not used)
+
+R2 requires a payment method on the Cloudflare account, so this site does not
+use it; the prune sync above is the card-free alternative. The tooling below
+is kept for reference only.
 
 Until this is done, a pruned strip's PNG is still reachable by direct URL and
 in git history. After it, the art lives in an R2 bucket under random keys,
