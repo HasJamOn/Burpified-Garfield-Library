@@ -402,7 +402,8 @@ function pendingOf(sb) {
           if (!fs.existsSync(path.join(archiveDir, srcOf(d)))) { missing++; firstMissing = firstMissing || d; }
         }
       }
-      t("strip corpus non-empty (sanity)", dates > 17000);
+      // Shrinks as the community prunes (scripts/sync_pruned_deletions.py).
+      t("strip corpus non-empty (sanity)", dates > 1000);
       t("every archived strip resolves at its srcOf path", missing === 0,
         );
       if (missing) console.error("  first unresolved date: " + firstMissing + " (" + missing + " total)");
