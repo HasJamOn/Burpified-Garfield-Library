@@ -15,6 +15,21 @@ from collections import defaultdict
 from pathlib import Path
 
 from panel_fit import DATE_RE, png_dimensions
+import json
+
+# Once the strip art lives in R2 (scripts/migrate_images_to_r2.py), the PNGs
+# leave the repo and this manifest - written by that script, holding ONLY
+# dates and pixel sizes, never storage keys - is what the generator builds
+# from. A strip whose PNG is still on disk is emitted exactly as before.
+MANIFEST_NAME = "strips_manifest.json"
+
+
+def load_manifest(output_dir: Path) -> dict[str, list[int]]:
+    path = output_dir / MANIFEST_NAME
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {k: v for k, v in data.get("strips", {}).items() if DATE_RE.search(k)}
 from site_chrome import (BURP_MONTH_SCRIPT, HALL_CSS, HALL_SCRIPT,
                          SITE_HEADER_CSS, site_footer, site_header)
 
@@ -181,6 +196,7 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
     import build_burp_page as _v2_burp
     _v2_burp.main()
 
+    manifest = load_manifest(output_dir)
     sorted_keys = sorted(entries.keys())
     for idx, ((y, m), days) in enumerate(sorted(entries.items())):
         month_name = calendar.month_name[m]
@@ -202,11 +218,18 @@ def build_archive_html(output_dir: Path, entries: dict[tuple[int, int], list[tup
         for d, rel_img in sorted(days):
             # width/height come from the PNG header itself, so the browser
             # reserves the strip's aspect box before it loads (CLS-free).
-            dims = png_dimensions(output_dir / str(y) / rel_img)
+            img_path = output_dir / str(y) / rel_img
+            date_s = f"{y}-{m:02d}-{d:02d}"
+            on_disk = img_path.exists()
+            dims = png_dimensions(img_path) if on_disk else tuple(manifest.get(date_s) or ()) or None
             size_attrs = f' width="{dims[0]}" height="{dims[1]}"' if dims else ""
+            # Art in R2: no src in the HTML at all. voting-client.js fills it
+            # from the Worker's /month reply, which never returns an image for
+            # a pruned strip - so a pruned strip has no address to load.
+            src_attr = f'src="{html.escape(rel_img)}"' if on_disk else f'data-r2="{date_s}"'
             strip_lines.append(
                 f'  <div class="strip" id="{y}-{m:02d}-{d:02d}"><h3>{y}-{m:02d}-{d:02d}</h3>'
-                f'<img src="{html.escape(rel_img)}" alt="Garfield strip {y}-{m:02d}-{d:02d} (Burpified)"'
+                f'<img {src_attr} alt="Garfield strip {y}-{m:02d}-{d:02d} (Burpified)"'
                 f' loading="lazy"{size_attrs}>'
                 f'<div class="burp" data-id="{html.escape(Path(rel_img).stem)}">'
                 f'<em class="burp-q">Does it burp?</em> '
@@ -273,6 +296,13 @@ def rebuild_entries_from_output(output_dir: Path) -> dict[tuple[int, int], list[
             continue
         y, m, d = int(mm.group(1)), int(mm.group(2)), int(mm.group(3))
         entries[(y, m)].append((d, f"strips/{img.name}"))
+    # Strips whose art has moved to R2 come from the manifest instead.
+    on_disk = {(y, m, d) for (y, m), days in entries.items() for d, _ in days}
+    for date_s in load_manifest(output_dir):
+        mm = DATE_RE.search(date_s)
+        y, m, d = int(mm.group(1)), int(mm.group(2)), int(mm.group(3))
+        if (y, m, d) not in on_disk:
+            entries[(y, m)].append((d, f"strips/{date_s}.png"))
     build_archive_html(output_dir, entries)
     # Keep the shared light/dark theme on every (re)generated page.
     try:

@@ -36,10 +36,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - name: Check secrets
+      - name: Check token (+ find the account if no CLOUDFLARE_ACCOUNT_ID secret)
         run: |
           [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::Add the CLOUDFLARE_API_TOKEN repository secret first"; exit 1; }
-          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || { echo "::error::Add the CLOUDFLARE_ACCOUNT_ID repository secret first"; exit 1; }
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            ids=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts?per_page=50" \
+              | python -c "import json,sys; print(' '.join(a['id'] for a in json.load(sys.stdin).get('result') or []))")
+            n=$(echo $ids | wc -w)
+            [ "$n" = "1" ] || { echo "::error::Token sees $n accounts - add a CLOUDFLARE_ACCOUNT_ID repository secret"; exit 1; }
+            echo "CLOUDFLARE_ACCOUNT_ID=$ids" >> "$GITHUB_ENV"
+            echo "account found from the token"
+          fi
 
       # Only the upload needs the strip art; other steps skip the PNG download.
       - uses: actions/checkout@v4
@@ -153,6 +160,16 @@ jobs:
           pip install -q boto3 pillow
           python scripts/migrate_images_to_r2.py --apply --quiet-keys
           rm -f worker/.r2_keys.json worker/.r2_keys.tmp; rm -rf worker/.r2_image_keys
+
+      # The manifest holds dates + pixel sizes only (no keys): safe to publish,
+      # and the page generator needs it once the PNGs leave the repo.
+      - name: Keep the strip manifest
+        if: inputs.step == 'upload-images'
+        uses: actions/upload-artifact@v4
+        with:
+          name: strips-manifest
+          path: archive/strips_manifest.json
+          retention-days: 30
 
       - name: Verify a few uploads are publicly reachable
         if: inputs.step == 'upload-images'

@@ -9,6 +9,11 @@
  *   GET  /duel-pair          two random strips + current ratings (2 row reads)
  *   GET  /leaderboard?type=burp|elo|haha|no   top 50, edge-cached 60s
  *   GET  /stats              Vote Breakdown Bar counters (1-row read, no-store)
+ *   GET  /queue              one random PENDING strip for the Review Queue
+ *                            (?skip=YYYY-MM-DD,... to avoid repeats)
+ *   GET  /strips?page=N      APPROVED strips only (gallery), 50/page, edge-cached 60s
+ *   POST /admin/prune        {ids|dates:[...]} Bearer ADMIN_TOKEN - manual/takedown prune
+ *   POST /admin/purge-images Bearer ADMIN_TOKEN - delete R2 images of pruned strips
  *   POST /vote               {strip_id|date, choice:"haha"|"no", website, anon_id?}
  *                            (a repeat vote with the other choice switches it: {changed:true})
  *   POST /duel               {winner_id|winner_date, loser_id|loser_date, duel_token, website, anon_id?}
@@ -28,6 +33,11 @@
  *     duel_token (10-minute validity, random jti nonce) before any vote is
  *     applied; the jti is claimed in the same D1 batch as the vote dedup keys,
  *     so a replayed token costs zero extra queries and cannot double-count
+ *   - community pruning: strips.status (pending|approved|pruned) is set by the
+ *     strips_status trigger in schema.sql on every tally change, in the same
+ *     transaction as the vote; pruned is final. Votes, switches, imports and
+ *     duels never touch a pruned strip, and when an R2 bucket is bound
+ *     (STRIPS) a newly pruned strip's image object is deleted outright
  *   - CORS is an origin allowlist (burp-votes-web.pages.dev, localhost dev,
  *     plus https://hasjamon.github.io while the site is still on GitHub
  *     Pages); unlisted origins get no Access-Control-Allow-Origin header
@@ -201,9 +211,10 @@ function expectedScore(ra, rb) {
 // DELETE ... LIMIT is not standard SQLite, so bound via rowid subquery.
 function maybePruneDedup(env, nowSec) {
   if (Math.random() >= PRUNE_PROBABILITY) return null;
+  // Returns the prepared statement (NOT .run()): every caller adds it to a
+  // D1 batch, which only accepts statements - a promise there throws.
   return env.DB.prepare("DELETE FROM vote_dedup WHERE rowid IN (SELECT rowid FROM vote_dedup WHERE expires_at < ? LIMIT ?)")
-    .bind(nowSec, PRUNE_LIMIT)
-    .run();
+    .bind(nowSec, PRUNE_LIMIT);
 }
 
 async function enforceRateLimit(env, request) {
@@ -383,7 +394,9 @@ async function verifyDuelToken(env, token, idA, idB, nowSec) {
   return ok ? { ok: true, jti } : false;
 }
 
-function stripView(row) {
+// env is optional: with it, a row carrying image_key gets its public R2 URL
+// as `image` (null while the art is still served from the repo).
+function stripView(row, env) {
   return {
     id: row.id,
     date: row.strip_date,
@@ -393,12 +406,68 @@ function stripView(row) {
     elo: row.elo,
     wins: row.wins,
     losses: row.losses,
+    status: row.status,
+    image: env ? imageUrl(env, row) : undefined,
   };
+}
+
+// ---- community pruning helpers ----
+
+const QUEUE_SKIP_MAX = 20;
+
+// Public image URL for a strip whose art has moved to R2 (image_key set and
+// IMAGE_BASE configured). null = the page serves it from the repo path.
+function imageUrl(env, row) {
+  const base = String((env && env.IMAGE_BASE) || "");
+  if (!row || !row.image_key || !base || row.status === "pruned") return null;
+  return base.replace(/\/+$/, "") + "/" + row.image_key;
+}
+
+function prunedResponse(env, stripId) {
+  return json(
+    {
+      ok: false,
+      code: "PRUNED",
+      pruned: true,
+      strip: { id: stripId, status: "pruned" },
+      message: "The community pruned this strip - it is gone for good and takes no more votes.",
+    },
+    410,
+    env
+  );
+}
+
+// Delete a pruned strip's image from R2 (binding STRIPS), then forget the
+// key. Best effort and idempotent: R2 delete of a missing key is a no-op, and
+// POST /admin/purge-images sweeps anything a failed delete left behind.
+async function deletePrunedImage(env, stripId) {
+  if (!env.STRIPS || typeof env.STRIPS.delete !== "function") return false;
+  try {
+    const row = await env.DB.prepare(
+      "SELECT image_key FROM strips WHERE id = ? AND status = 'pruned' AND image_key IS NOT NULL"
+    ).bind(stripId).first();
+    if (!row) return false;
+    await env.STRIPS.delete(row.image_key);
+    await env.DB.prepare("UPDATE strips SET image_key = NULL WHERE id = ? AND image_key = ?")
+      .bind(stripId, row.image_key).run();
+    return true;
+  } catch (err) {
+    logError(env, "r2-delete", err);
+    return false;
+  }
+}
+
+// Runs the image delete after the response when the runtime allows it.
+function afterPrune(env, ctx, row) {
+  if (!row || row.status !== "pruned") return;
+  const p = deletePrunedImage(env, row.id);
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(p);
 }
 
 // ---------------------------------------------------------------- handlers
 
 async function handleVote(request, env) {
+  const ctx = request.ctx;
   const body = await readJson(request);
   if (!body) return badRequest("body must be a JSON object", env);
   if (honeypotTripped(body)) return json({ ok: true, ignored: true }, 200, env);
@@ -428,7 +497,7 @@ async function handleVote(request, env) {
     if (claim.state === "quota") return quotaResponse(env, claim.err);
     if (claim.state === "duplicate" && claim.which === "voter") {
       // Same voter, same strip: this is a change of mind if the choice differs.
-      return switchBurpVote(env, stripId, voterKey, choice);
+      return switchBurpVote(env, stripId, voterKey, choice, ctx);
     }
     if (claim.state === "duplicate") {
       return json(
@@ -438,19 +507,29 @@ async function handleVote(request, env) {
     }
     claimedKeys = claim.keys;
 
-    await env.DB.batch([
+    // "AND status != 'pruned'": a pruned strip takes no votes. The pruning
+    // rules themselves run in the strips_status trigger, inside this batch.
+    const voteRes = await env.DB.batch([
       env.DB.prepare(
         choice === "haha"
-          ? "UPDATE strips SET burp_haha = burp_haha + 1, burp_votes = burp_votes + 1 WHERE id = ?"
-          : "UPDATE strips SET burp_no = burp_no + 1, burp_votes = burp_votes + 1 WHERE id = ?"
+          ? "UPDATE strips SET burp_haha = burp_haha + 1, burp_votes = burp_votes + 1 WHERE id = ? AND status != 'pruned'"
+          : "UPDATE strips SET burp_no = burp_no + 1, burp_votes = burp_votes + 1 WHERE id = ? AND status != 'pruned'"
       ).bind(stripId),
       maybePruneDedup(env, nowSec),
     ].filter(Boolean));
+    const applied = voteRes[0] && voteRes[0].meta && typeof voteRes[0].meta.changes === "number"
+      ? voteRes[0].meta.changes : 1;
+    if (applied === 0) {
+      // Already pruned: hand the dedup slot back (nothing was counted).
+      await releaseDedupKeys(env, claimedKeys);
+      return prunedResponse(env, stripId);
+    }
 
     const row = await env.DB.prepare(
-      "SELECT id, strip_date, burp_haha, burp_no, burp_votes FROM strips WHERE id = ?"
+      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, status FROM strips WHERE id = ?"
     ).bind(stripId).first();
-    return json({ ok: true, strip: row ? stripView(row) : { id: stripId } }, 200, env);
+    afterPrune(env, ctx, row);
+    return json({ ok: true, strip: row ? stripView(row, env) : { id: stripId } }, 200, env);
   } catch (err) {
     if (isQuotaError(err)) {
       // Free the dedup slot this request claimed so the client's queued
@@ -468,14 +547,17 @@ async function handleVote(request, env) {
 // loser of the race matches 0 rows in both statements. Votes cast before the
 // choice column existed (choice IS NULL) can't be switched - we don't know
 // which counter to take the vote back from.
-async function switchBurpVote(env, stripId, voterKey, choice) {
+async function switchBurpVote(env, stripId, voterKey, choice, ctx) {
   const from = choice === "haha" ? "no" : "haha";
+  // A pruned strip's votes are frozen: no changing your mind afterwards.
+  const cur = await env.DB.prepare("SELECT status FROM strips WHERE id = ?").bind(stripId).first();
+  if (cur && cur.status === "pruned") return prunedResponse(env, stripId);
   const res = await env.DB.batch([
     env.DB.prepare(
       (choice === "haha"
         ? "UPDATE strips SET burp_haha = burp_haha + 1, burp_no = burp_no - 1"
         : "UPDATE strips SET burp_no = burp_no + 1, burp_haha = burp_haha - 1") +
-      " WHERE id = ? AND EXISTS (SELECT 1 FROM vote_dedup WHERE dedup_key = ? AND choice = ?)"
+      " WHERE id = ? AND status != 'pruned' AND EXISTS (SELECT 1 FROM vote_dedup WHERE dedup_key = ? AND choice = ?)"
     ).bind(stripId, voterKey, from),
     env.DB.prepare("UPDATE vote_dedup SET choice = ? WHERE dedup_key = ? AND choice = ?")
       .bind(choice, voterKey, from),
@@ -495,9 +577,10 @@ async function switchBurpVote(env, stripId, voterKey, choice) {
     );
   }
   const row = await env.DB.prepare(
-    "SELECT id, strip_date, burp_haha, burp_no, burp_votes FROM strips WHERE id = ?"
+    "SELECT id, strip_date, burp_haha, burp_no, burp_votes, status FROM strips WHERE id = ?"
   ).bind(stripId).first();
-  return json({ ok: true, changed: true, choice, strip: row ? stripView(row) : { id: stripId } }, 200, env);
+  afterPrune(env, ctx, row);
+  return json({ ok: true, changed: true, choice, strip: row ? stripView(row, env) : { id: stripId } }, 200, env);
 }
 
 async function handleDuel(request, env) {
@@ -559,7 +642,7 @@ async function applyDuel(env, request, body, wRes, lRes, nowSec, duelJti) {
     // in a helper because a CAS collision below re-reads the freshest ratings.
     const readPair = async () => {
       const { results } = await env.DB.prepare(
-        "SELECT id, strip_date, elo, wins, losses FROM strips WHERE id IN (?, ?)"
+        "SELECT id, strip_date, elo, wins, losses, status FROM strips WHERE id IN (?, ?)"
       ).bind(wRes.value, lRes.value).all();
       if (results.length !== 2) return null;
       return {
@@ -569,6 +652,8 @@ async function applyDuel(env, request, body, wRes, lRes, nowSec, duelJti) {
     };
     let pair = await readPair();
     if (!pair) return badRequest("one of the strips does not exist", env);
+    if (pair.winner.status === "pruned") return prunedResponse(env, pair.winner.id);
+    if (pair.loser.status === "pruned") return prunedResponse(env, pair.loser.id);
 
     // Claim the voter key, the 24h IP key AND the token jti FIRST, on their
     // own: a duplicate must return before any Elo/win count is touched (a
@@ -788,12 +873,12 @@ async function handleMigrate(request, env) {
       applied++;
       if (e.burp) {
         applyStmts.push(e.burp.choice === "haha"
-          ? env.DB.prepare("UPDATE strips SET burp_haha = burp_haha + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(e.burp.id)
-          : env.DB.prepare("UPDATE strips SET burp_no = burp_no + 1, burp_votes = burp_votes + 1 WHERE id = ?").bind(e.burp.id));
+          ? env.DB.prepare("UPDATE strips SET burp_haha = burp_haha + 1, burp_votes = burp_votes + 1 WHERE id = ? AND status != 'pruned'").bind(e.burp.id)
+          : env.DB.prepare("UPDATE strips SET burp_no = burp_no + 1, burp_votes = burp_votes + 1 WHERE id = ? AND status != 'pruned'").bind(e.burp.id));
       } else {
         applyStmts.push(
-          env.DB.prepare("UPDATE strips SET wins = wins + 1, elo = MIN(3000, elo + 8) WHERE id = ?").bind(e.duel.w),
-          env.DB.prepare("UPDATE strips SET losses = losses + 1, elo = MAX(100, elo - 8) WHERE id = ?").bind(e.duel.l)
+          env.DB.prepare("UPDATE strips SET wins = wins + 1, elo = MIN(3000, elo + 8) WHERE id = ? AND status != 'pruned'").bind(e.duel.w),
+          env.DB.prepare("UPDATE strips SET losses = losses + 1, elo = MAX(100, elo - 8) WHERE id = ? AND status != 'pruned'").bind(e.duel.l)
         );
       }
     });
@@ -814,33 +899,31 @@ async function handleMigrate(request, env) {
   }
 }
 
+// First non-pruned strip at or after a random id, wrapping to the start.
+// idx_strips_status_id / the primary key keep this to a handful of row reads
+// (no ORDER BY RANDOM()); excludeId keeps the two duel sides distinct.
+async function pickLiveStrip(env, startId, excludeId, cols) {
+  const base = "SELECT " + cols + " FROM strips WHERE status != 'pruned' AND id != ?";
+  return (await env.DB.prepare(base + " AND id >= ? ORDER BY id LIMIT 1").bind(excludeId || 0, startId).first()) ||
+    (await env.DB.prepare(base + " ORDER BY id LIMIT 1").bind(excludeId || 0).first());
+}
+
 async function handleDuelPair(env) {
   const total = parseInt(env.TOTAL_STRIPS, 10) || 17699;
   const nowSec = Math.floor(Date.now() / 1000);
-  // Pick two DISTINCT random ids in JS; 2-row IN query. No ORDER BY RANDOM().
-  let a = Math.floor(Math.random() * total) + 1;
-  let b = Math.floor(Math.random() * total) + 1;
-  let guard = 0;
-  while (b === a && guard++ < 10) b = Math.floor(Math.random() * total) + 1;
-  if (b === a) b = (a % total) + 1;
-  const { results } = await env.DB.prepare(
-    "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips WHERE id IN (?, ?)"
-  ).bind(a, b).all();
-  if (results.length !== 2) {
-    // Seeding lagged behind TOTAL_STRIPS: fall back to a sequential pair.
-    const fb = await env.DB.prepare(
-      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips WHERE id IN (1, 2)"
-    ).all();
-    const fbLo = Math.min(1, 2), fbHi = Math.max(1, 2);
-    const fbToken = await signDuelToken(env, fbLo, fbHi, nowSec + DUEL_TOKEN_TTL_SECONDS);
-    return json({ ok: true, pair: fb.results.map(stripView), fallback: true, duel_token: fbToken, duel_token_expires_in: DUEL_TOKEN_TTL_SECONDS }, 200, env);
+  const COLS = "id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses, status, image_key";
+  // Two random starting points; pruned strips never enter a bout.
+  const first = await pickLiveStrip(env, Math.floor(Math.random() * total) + 1, 0, COLS);
+  const second = first ? await pickLiveStrip(env, Math.floor(Math.random() * total) + 1, first.id, COLS) : null;
+  if (!first || !second) {
+    return json({ ok: false, code: "NO_STRIPS", message: "Not enough unpruned strips left for a bout." }, 404, env);
   }
-  const ids = results.map((r) => r.id);
-  const lo = Math.min.apply(null, ids);
-  const hi = Math.max.apply(null, ids);
+  const results = [first, second];
+  const lo = Math.min(first.id, second.id);
+  const hi = Math.max(first.id, second.id);
   const duelToken = await signDuelToken(env, lo, hi, nowSec + DUEL_TOKEN_TTL_SECONDS);
   return json(
-    { ok: true, pair: results.map(stripView), duel_token: duelToken, duel_token_expires_in: DUEL_TOKEN_TTL_SECONDS },
+    { ok: true, pair: results.map((r) => stripView(r, env)), duel_token: duelToken, duel_token_expires_in: DUEL_TOKEN_TTL_SECONDS },
     200, env
   );
 }
@@ -850,10 +933,10 @@ async function handleVotes(env, idRaw) {
   if (!resolved.ok) return badRequest(resolved.message, env);
   try {
     const row = await env.DB.prepare(
-      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips WHERE id = ?"
+      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses, status, image_key FROM strips WHERE id = ?"
     ).bind(resolved.value).first();
     if (!row) return json({ ok: false, code: "NOT_FOUND", message: "no such strip" }, 404, env);
-    return json({ ok: true, strip: stripView(row) }, 200, env);
+    return json({ ok: true, strip: stripView(row, env) }, 200, env);
   } catch (err) {
     if (isQuotaError(err)) {
       return quotaResponse(env, err, "The shared service hit its daily row limit. Tallies refresh after 00:00 UTC.");
@@ -893,18 +976,20 @@ async function handleLeaderboard(request, env, url) {
   // narrows the matched set to voted strips; the ORDER BY sort then only runs
   // over that small subset - there is no index on burp_haha/burp_no and none
   // is needed at this scale.
-  const SELECT_COLS = "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses FROM strips";
+  // Pruned strips are gone: they never appear on a board.
+  const SELECT_COLS = "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses, status, image_key FROM strips";
+  const LIVE = " AND status != 'pruned'";
   const sql =
     type === "elo"
-      ? SELECT_COLS + " WHERE wins + losses > 0 ORDER BY elo DESC, wins DESC, strip_date ASC LIMIT 50"
+      ? SELECT_COLS + " WHERE wins + losses > 0" + LIVE + " ORDER BY elo DESC, wins DESC, strip_date ASC LIMIT 50"
       : type === "haha"
-        ? SELECT_COLS + " WHERE burp_votes > 0 ORDER BY burp_haha DESC, strip_date ASC LIMIT 50"
+        ? SELECT_COLS + " WHERE burp_votes > 0" + LIVE + " ORDER BY burp_haha DESC, strip_date ASC LIMIT 50"
         : type === "no"
-          ? SELECT_COLS + " WHERE burp_votes > 0 ORDER BY burp_no DESC, strip_date ASC LIMIT 50"
-          : SELECT_COLS + " WHERE burp_votes > 0 ORDER BY burp_votes DESC, strip_date ASC LIMIT 50";
+          ? SELECT_COLS + " WHERE burp_votes > 0" + LIVE + " ORDER BY burp_no DESC, strip_date ASC LIMIT 50"
+          : SELECT_COLS + " WHERE burp_votes > 0" + LIVE + " ORDER BY burp_votes DESC, strip_date ASC LIMIT 50";
   try {
     const { results } = await env.DB.prepare(sql).all();
-    const body = JSON.stringify({ ok: true, type, board: results.map(stripView) });
+    const body = JSON.stringify({ ok: true, type, board: results.map((r) => stripView(r, env)) });
     const headers = new Headers(JSON_HEADERS);
     for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);
     headers.set("cache-control", "public, max-age=60");
@@ -938,11 +1023,13 @@ async function handleMonth(request, env, ym) {
   }
   try {
     const { results } = await env.DB.prepare(
-      "SELECT id, strip_date, burp_haha, burp_no, burp_votes FROM strips WHERE strip_date LIKE ? ORDER BY strip_date"
+      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, status, image_key FROM strips WHERE strip_date LIKE ? ORDER BY strip_date"
     ).bind(ym + "-%").all();
+    // status lets the month page hide strips the community has pruned.
     const body = JSON.stringify({
       ok: true, month: ym,
-      strips: results.map((r) => ({ id: r.id, date: r.strip_date, haha: r.burp_haha, no: r.burp_no, votes: r.burp_votes })),
+      // image: the strip's R2 URL, or null (pruned, or art still in the repo).
+      strips: results.map((r) => ({ id: r.id, date: r.strip_date, haha: r.burp_haha, no: r.burp_no, votes: r.burp_votes, status: r.status, image: r.status === "pruned" ? null : imageUrl(env, r) })),
     });
     const headers = new Headers(JSON_HEADERS);
     for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);
@@ -1052,7 +1139,7 @@ async function handleHealth(env) {
 // endpoint stays honest either way.
 async function handleStats(env) {
   const SELECT_ROW =
-    "SELECT id, haha_wins, no_wins, unvoted, tied, total, updated_at FROM vote_breakdown WHERE id = 1";
+    "SELECT id, haha_wins, no_wins, unvoted, tied, total, updated_at, pruned FROM vote_breakdown WHERE id = 1";
   try {
     let { results } = await env.DB.prepare(SELECT_ROW).all();
     if (!results.length) {
@@ -1064,20 +1151,23 @@ async function handleStats(env) {
           "unvoted INTEGER NOT NULL DEFAULT 0," +
           "tied INTEGER NOT NULL DEFAULT 0," +
           "total INTEGER NOT NULL DEFAULT 0," +
-          "updated_at INTEGER NOT NULL DEFAULT 0)"
+          "updated_at INTEGER NOT NULL DEFAULT 0," +
+          "pruned INTEGER NOT NULL DEFAULT 0)"
       ).run();
       await env.DB.prepare(
-        "INSERT OR IGNORE INTO vote_breakdown (id, haha_wins, no_wins, unvoted, tied, total, updated_at) " +
+        "INSERT OR IGNORE INTO vote_breakdown (id, haha_wins, no_wins, unvoted, tied, total, updated_at, pruned) " +
           "SELECT 1," +
-          " COALESCE(SUM(CASE WHEN burp_haha > burp_no THEN 1 ELSE 0 END), 0)," +
-          " COALESCE(SUM(CASE WHEN burp_no > burp_haha THEN 1 ELSE 0 END), 0)," +
-          " COALESCE(SUM(CASE WHEN burp_haha = 0 AND burp_no = 0 THEN 1 ELSE 0 END), 0)," +
-          " COALESCE(SUM(CASE WHEN burp_haha = burp_no AND burp_haha > 0 THEN 1 ELSE 0 END), 0)," +
-          " COUNT(*), strftime('%s','now') FROM strips"
+          " COALESCE(SUM(CASE WHEN status != 'pruned' AND burp_haha > burp_no THEN 1 ELSE 0 END), 0)," +
+          " COALESCE(SUM(CASE WHEN status != 'pruned' AND burp_no > burp_haha THEN 1 ELSE 0 END), 0)," +
+          " COALESCE(SUM(CASE WHEN status != 'pruned' AND burp_haha = 0 AND burp_no = 0 THEN 1 ELSE 0 END), 0)," +
+          " COALESCE(SUM(CASE WHEN status != 'pruned' AND burp_haha = burp_no AND burp_haha > 0 THEN 1 ELSE 0 END), 0)," +
+          " COUNT(*), strftime('%s','now')," +
+          " COALESCE(SUM(CASE WHEN status = 'pruned' THEN 1 ELSE 0 END), 0) FROM strips"
       ).run();
       ({ results } = await env.DB.prepare(SELECT_ROW).all());
     }
-    const b = results[0] || { haha_wins: 0, no_wins: 0, unvoted: 0, tied: 0, total: 0, updated_at: 0 };
+    const b = results[0] || { haha_wins: 0, no_wins: 0, unvoted: 0, tied: 0, total: 0, updated_at: 0, pruned: 0 };
+    if (b.pruned === undefined || b.pruned === null) b.pruned = 0;
     return json({ ok: true, breakdown: b }, 200, env, { "cache-control": "no-store" });
   } catch (err) {
     if (isQuotaError(err)) {
@@ -1085,6 +1175,135 @@ async function handleStats(env) {
     }
     throw err;
   }
+}
+
+
+// GET /queue -> ONE random pending strip for the Review Queue. The site
+// serves pending strips one at a time here instead of as a browsable list.
+// Random start id + "status = 'pending' AND id >= ?" walks idx_strips_status_id
+// (a few row reads, never ORDER BY RANDOM()). ?skip=date,date,... (up to 20)
+// lets the page avoid showing the visitor the same strip twice in a row.
+async function handleQueue(env, url) {
+  const total = parseInt(env.TOTAL_STRIPS, 10) || 17699;
+  const skip = String(url.searchParams.get("skip") || "")
+    .split(",").map((x) => x.trim()).filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x)).slice(0, QUEUE_SKIP_MAX);
+  const notIn = skip.length ? " AND strip_date NOT IN (" + skip.map(() => "?").join(",") + ")" : "";
+  const COLS = "id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses, status, image_key";
+  const start = Math.floor(Math.random() * total) + 1;
+  try {
+    const row =
+      (await env.DB.prepare("SELECT " + COLS + " FROM strips WHERE status = 'pending' AND id >= ?" + notIn + " ORDER BY id LIMIT 1")
+        .bind(start, ...skip).first()) ||
+      (await env.DB.prepare("SELECT " + COLS + " FROM strips WHERE status = 'pending'" + notIn + " ORDER BY id LIMIT 1")
+        .bind(...skip).first());
+    if (!row) {
+      return json({ ok: true, empty: true, message: "The Review Queue is empty - every strip has been judged." }, 200, env,
+        { "cache-control": "no-store" });
+    }
+    return json({ ok: true, strip: stripView(row, env) }, 200, env,
+      { "cache-control": "no-store" });
+  } catch (err) {
+    if (isQuotaError(err)) {
+      return quotaResponse(env, err, "The shared service hit its daily row limit. The Review Queue reopens after 00:00 UTC.");
+    }
+    throw err;
+  }
+}
+
+// GET /strips?page=N -> APPROVED strips only (the community-kept gallery),
+// best-loved first, 50 per page, edge-cached 60s.
+const GALLERY_PAGE_SIZE = 50;
+async function handleStrips(request, env, url) {
+  const page = Math.max(1, Math.min(1000, parseInt(url.searchParams.get("page") || "1", 10) || 1));
+  const cache = caches.default;
+  const cacheKey = new Request("https://burp-votes.invalid/strips/" + page, { cf: { cacheTtl: 60 } });
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    const headers = new Headers(cached.headers);
+    for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);
+    headers.set("x-cache", "HIT");
+    return new Response(cached.body, { status: cached.status, headers });
+  }
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT id, strip_date, burp_haha, burp_no, burp_votes, elo, wins, losses, status, image_key FROM strips" +
+      " WHERE status = 'approved' ORDER BY burp_haha DESC, burp_votes DESC, strip_date ASC LIMIT ? OFFSET ?"
+    ).bind(GALLERY_PAGE_SIZE + 1, (page - 1) * GALLERY_PAGE_SIZE).all();
+    const more = results.length > GALLERY_PAGE_SIZE;
+    const rows = results.slice(0, GALLERY_PAGE_SIZE).map((r) => stripView(r, env));
+    const body = JSON.stringify({ ok: true, page, more, strips: rows });
+    const headers = new Headers(JSON_HEADERS);
+    for (const [k, v] of Object.entries(corsHeaders(env))) headers.set(k, v);
+    headers.set("cache-control", "public, max-age=60");
+    headers.set("x-cache", "MISS");
+    const storeHeaders = new Headers(JSON_HEADERS);
+    storeHeaders.set("cache-control", "public, max-age=60");
+    if (request.ctx) request.ctx.waitUntil(cache.put(cacheKey, new Response(body, { status: 200, headers: storeHeaders })));
+    return new Response(body, { status: 200, headers });
+  } catch (err) {
+    if (isQuotaError(err)) {
+      return quotaResponse(env, err, "The shared service hit its daily row limit. The gallery refreshes after 00:00 UTC.");
+    }
+    throw err;
+  }
+}
+
+// ---- admin (Bearer ADMIN_TOKEN secret; routes answer 404 when unset) ----
+
+const ADMIN_PRUNE_MAX = 100;
+
+function adminAuthorized(request, env) {
+  const want = String(env.ADMIN_TOKEN || "");
+  if (want.length < 16) return false;
+  const got = String(request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+  return timingSafeEqualBytes(enc.encode(got), enc.encode(want));
+}
+
+// POST /admin/prune {ids:[...]} or {dates:[...]} -> prune now (takedown
+// requests, bulk removals). Goes through the same status column, so the bar,
+// boards, queue and image deletion all follow automatically.
+async function handleAdminPrune(request, env) {
+  const body = await readJson(request);
+  if (!body) return badRequest("body must be a JSON object", env);
+  const ids = Array.isArray(body.ids) ? body.ids.filter((x) => Number.isInteger(x) && x > 0) : [];
+  const dates = Array.isArray(body.dates) ? body.dates.filter((x) => typeof x === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x)) : [];
+  if (!ids.length && !dates.length) return badRequest("give ids:[int] or dates:[YYYY-MM-DD]", env);
+  if (ids.length + dates.length > ADMIN_PRUNE_MAX) return badRequest("max " + ADMIN_PRUNE_MAX + " strips per call", env);
+  const now = Math.floor(Date.now() / 1000);
+  const stmts = [];
+  if (ids.length) {
+    stmts.push(env.DB.prepare(
+      "UPDATE strips SET status = 'pruned', pruned_at = ? WHERE status != 'pruned' AND id IN (" + ids.map(() => "?").join(",") + ")"
+    ).bind(now, ...ids));
+  }
+  if (dates.length) {
+    stmts.push(env.DB.prepare(
+      "UPDATE strips SET status = 'pruned', pruned_at = ? WHERE status != 'pruned' AND strip_date IN (" + dates.map(() => "?").join(",") + ")"
+    ).bind(now, ...dates));
+  }
+  const res = await env.DB.batch(stmts);
+  const pruned = res.reduce((n, r) => n + ((r && r.meta && r.meta.changes) || 0), 0);
+  const purge = await purgePrunedImages(env, ADMIN_PRUNE_MAX);
+  return json({ ok: true, pruned, images_deleted: purge.deleted }, 200, env);
+}
+
+// Delete R2 objects of pruned strips that still hold an image_key.
+async function purgePrunedImages(env, limit) {
+  if (!env.STRIPS || typeof env.STRIPS.delete !== "function") return { deleted: 0, r2: false };
+  const { results } = await env.DB.prepare(
+    "SELECT id, image_key FROM strips WHERE status = 'pruned' AND image_key IS NOT NULL LIMIT ?"
+  ).bind(limit).all();
+  if (!results.length) return { deleted: 0, r2: true };
+  await env.STRIPS.delete(results.map((r) => r.image_key));
+  await env.DB.batch(results.map((r) =>
+    env.DB.prepare("UPDATE strips SET image_key = NULL WHERE id = ? AND image_key = ?").bind(r.id, r.image_key)
+  ));
+  return { deleted: results.length, r2: true };
+}
+
+async function handleAdminPurge(env) {
+  const r = await purgePrunedImages(env, 500);
+  return json({ ok: true, images_deleted: r.deleted, r2_bound: r.r2 }, 200, env);
 }
 
 // ---------------------------------------------------------------- router
@@ -1121,6 +1340,21 @@ export default {
       if (path === "/stats" && request.method === "GET") {
         return await handleStats(env);
       }
+      if (path === "/queue" && request.method === "GET") {
+        return await handleQueue(env, url);
+      }
+      if (path === "/strips" && request.method === "GET") {
+        return await handleStrips(request, env, url);
+      }
+      if (path.startsWith("/admin/")) {
+        // Unknown to anyone without the token: same 404 as a missing route.
+        if (request.method !== "POST" || !adminAuthorized(request, env)) {
+          return json({ ok: false, code: "NOT_FOUND", message: "no such route" }, 404, env);
+        }
+        if (path === "/admin/prune") return await handleAdminPrune(request, env);
+        if (path === "/admin/purge-images") return await handleAdminPurge(env);
+        return json({ ok: false, code: "NOT_FOUND", message: "no such route" }, 404, env);
+      }
       if (path.startsWith("/votes/") && request.method === "GET") {
         return await handleVotes(env, decodeURIComponent(path.slice("/votes/".length)));
       }
@@ -1151,4 +1385,4 @@ export default {
 
 // Named exports for the unit tests in scripts/test_burp_logic.js (the Workers
 // runtime ignores them; the default export is the entrypoint).
-export { handleMigrate, handleVote, resolveCorsOrigin, signDuelToken, verifyDuelToken, sha256Hex, isQuotaError, handleHealth, applyDuel, handleLeaderboard, handleDuelPair, handleStats };
+export { handleQueue, handleStrips, handleAdminPrune, purgePrunedImages, deletePrunedImage, handleMigrate, handleVote, resolveCorsOrigin, signDuelToken, verifyDuelToken, sha256Hex, isQuotaError, handleHealth, applyDuel, handleLeaderboard, handleDuelPair, handleStats };

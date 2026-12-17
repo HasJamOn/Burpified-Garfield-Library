@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <script>try{var _t=localStorage.getItem("burpTheme");if(_t==="dark"||(_t===null&&(localStorage.getItem("burpDark.v1")==="1"||(window.matchMedia&&matchMedia("(prefers-color-scheme: dark)").matches))))document.documentElement.classList.add("dark");}catch(e){}</script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The Burp Experiment - Burpified Garfield Library</title>
+  <style>
+    body { font-family: Georgia, serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; background: #fafafa; color: #222; line-height: 1.55; }
+    .site-header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 0.75rem 1rem; padding: 0.75rem 1rem; margin-bottom: 1.5rem;
+      background: #fff; border: 1px solid #ddd; border-radius: 10px;
+      box-shadow: 0 1px 3px rgba(0,0,0,.05);
+    }
+    .site-header .brand { font-weight: bold; font-size: 1.05rem; color: #222; text-decoration: none; }
+    .site-header .brand:hover { color: #1565c0; }
+    .site-header .nav-links { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.75rem; }
+    .site-header .nav-links a { color: #0645ad; text-decoration: none; padding: 0.32rem 0.6rem; border-radius: 6px; font-size: 0.94rem; }
+    .site-header .nav-links a:hover { background: #eef4ff; }
+    .site-header .nav-links a.active { font-weight: bold; background: #eef4ff; color: #0b3c91; }
+    .site-header .nav-links a.nav-cta {
+      color: #fff; font-weight: bold; padding: 0.42rem 0.9rem; border-radius: 8px;
+      background: linear-gradient(180deg, #2176d2, #1565c0);
+      box-shadow: 0 2px 5px rgba(21,101,192,.28);
+    }
+    .site-header .nav-links a.nav-cta:hover { filter: brightness(1.08); }
+    main { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1.5rem; }
+    h1 { color: #b00; margin-top: 0; }
+    a { color: #0645ad; }
+    .lede { font-size: 1.08rem; }
+    .rules { border-collapse: collapse; width: 100%; margin: .5rem 0 1rem; }
+    .rules th, .rules td { border: 1px solid #ddd; padding: .55rem .7rem; vertical-align: top; text-align: left; }
+    .rules th { width: 7.5rem; white-space: nowrap; }
+    .pr { color: #d32f2f; }
+    .exp-stats { font-size: 1.05rem; margin: .5rem 0 1rem; }
+    .exp-stats b { font-size: 1.25rem; }
+    html.dark .rules th, html.dark .rules td { border-color: #444c56; }
+  </style>
+
+  <link rel="stylesheet" href="../assets/css/theme.css">
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="index.html">Burpified Garfield Library</a>
+    <nav class="nav-links" aria-label="Primary navigation">
+      <a href="index.html">Archive Index</a>
+      <a href="burp.html" class="nav-cta">Burp vs. Burp</a>
+      <a href="privacy.html">Privacy</a>
+      <a href="copyright.html">Copyright</a>
+      <a href="behind-the-burps.html">Behind the Burps</a>
+      <a href="review.html">Review Queue</a>
+      <a href="how-it-works.html" class="active" aria-current="page">The Experiment</a>
+    </nav>
+  </header>
+  <main class="doc">
+    <h1>The Burp Experiment</h1>
+    <p class="lede">Every strip in this archive ends the same way: Garfield burps eight times. The question is whether that turns a comic into something new. <strong>You decide &mdash; and the archive shrinks as you do.</strong></p>
+
+    <h2>How it works</h2>
+    <ul>
+      <li>Every strip starts out <b>on trial</b>. The <a href="review.html">Review Queue</a> shows them one at a time, chosen at random.</li>
+      <li>Vote <b style="color:#1a7f37">Haha</b> if the burp makes a joke of its own, or <b style="color:#d97706">No</b> if it is just the original with noise.</li>
+      <li>You get one vote per strip. You can change your mind while the strip is still standing.</li>
+    </ul>
+
+    <h2>The rules</h2>
+    <table class="rules">
+      <tr><th>Approved</th><td>At least 10 votes and 60% or more say Haha. The strip joins the <a href="review.html#gallery">community gallery</a>. Later votes can still bring it down.</td></tr>
+      <tr><th class="pr">Pruned</th><td>Either 5 more No votes than Haha votes at any point (the fast track), or under 60% Haha once 10 votes are in. A pruned strip is <b>deleted, not hidden</b>, and takes no more votes.</td></tr>
+      <tr><th>On trial</th><td>Everything else. There is no time limit: strips stay on trial until the votes decide.</td></tr>
+    </table>
+
+    <h2>Why it shrinks</h2>
+    <p>This archive is meant to get smaller. Every pruned strip is gone for good, and what is left is only what the crowd thinks earns its place. Watch the <b class="pr">red Pruned</b> count in the bar at the bottom of every page grow as the community votes.</p>
+    <div id="exp-stats" class="exp-stats" aria-live="polite"></div>
+
+    <h2>The fine print</h2>
+    <p>Votes measure what this community finds funny. They are not a legal judgment, and they do not make anything here "fair use" or legally safe. Garfield is &copy; Jim Davis / Paws, Inc.</p>
+    <p>To have any strip removed, email <a href="mailto:hasjamon@outlook.com">hasjamon@outlook.com</a> (see <a href="copyright.html">Copyright &amp; Takedown</a>). Removal requests are handled promptly and do not wait for a vote.</p>
+  <footer style="margin-top: 3rem; padding: 1.25rem 1rem; border-top: 3px solid #b00; background: #fff; text-align: center;">
+    <span style="color: #555; font-size: 0.85rem;">Garfield &copy; Jim Davis / Paws, Inc. Strips shown in altered/transformative form.</span>
+    <span style="display: block; margin-top: 0.4rem; color: #555; font-size: 0.85rem;"><a href="copyright.html">Copyright &amp; Takedown</a> &middot; <a href="how-it-works.html">The Experiment</a> &middot; <a href="index.html">Archive Index</a> &middot; <a href="burp.html">Burp vs. Burp</a> &middot; <a href="behind-the-burps.html">Behind the Burps</a></span>
+    <div id="vote-breakdown" class="vote-breakdown" data-vote-breakdown></div>
+  </footer>
+
+  <script src="../assets/js/theme.js" defer></script>
+  <script src="../assets/js/voting-client.js" defer></script>
+  <script src="../assets/js/vote-breakdown.js" defer></script>
+  <script>
+  (function () {
+    function go() {
+      var api = window.BurpSync && window.BurpSync.api, box = document.getElementById("exp-stats");
+      if (!api || !box) return;
+      fetch(api + "/stats").then(function (r) { return r.json(); }).then(function (d) {
+        if (!d || !d.ok || !d.breakdown) return;
+        var b = d.breakdown, f = function (n) { return (n || 0).toLocaleString("en-US"); };
+        box.innerHTML = "So far: <b class=\"pr\">" + f(b.pruned) + "</b> of " + f(b.total) +
+          " strips pruned. <b>" + f(b.total - (b.pruned || 0)) + "</b> still standing.";
+      }).catch(function () {});
+    }
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", go); else setTimeout(go, 0);
+  })();
+  </script>
+</body>
+</html>

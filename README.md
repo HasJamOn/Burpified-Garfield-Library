@@ -121,7 +121,86 @@ python scripts/test_panel_fit.py # image-pipeline tests: panel detection,
                                  # master-fit rule, border guards (synthetic
                                  # fixtures only - never commit real strip art
                                  # as a test fixture)
+node scripts/test_leaderboard_e2e.js  # real Worker + real SQLite: boards,
+                                      # duels, pruning rules, queue, gallery
 ```
+
+### Community pruning ("The Burp Experiment")
+
+Every strip has a `status`: `pending` (on trial), `approved` or `pruned`.
+The rules run in the `strips_status` SQLite trigger (`worker/schema.sql`), in
+the same transaction as each vote, vote change or imported vote:
+
+| Rule | Result |
+| --- | --- |
+| `haha - no <= -5` at any point | pruned (fast track) |
+| 10+ votes and `haha / total >= 60%` | approved |
+| 10+ votes and below 60% | pruned |
+
+There is no time-based expiry. Pruned is final: the Worker refuses further
+votes and duels on a pruned strip (`410 PRUNED`), leaves it off every board,
+the duel picker and the Review Queue, and month pages swap it for a
+"Pruned by the community" note. The footer Vote Breakdown Bar shows pruned
+strips as a red segment with a red count (No is orange). Visitors see a
+first-visit notice and the rules on `archive/how-it-works.html`; the Review
+Queue and approved gallery are on `archive/review.html`.
+
+New Worker routes: `GET /queue` (one random pending strip), `GET /strips`
+(approved only), and `POST /admin/prune` / `POST /admin/purge-images`
+(Bearer `ADMIN_TOKEN` secret; 404 without it) for takedown requests.
+
+**Deploying to an existing database** (in this order):
+
+```bash
+cd worker
+npx wrangler d1 execute burp-votes --remote --file migrations/0003_strip_status_pruning.sql
+openssl rand -hex 24 | npx wrangler secret put ADMIN_TOKEN   # optional, for /admin/*
+npx wrangler deploy
+```
+
+### Moving the images to R2
+
+Until this is done, a pruned strip's PNG is still reachable by direct URL and
+in git history. After it, the art lives in an R2 bucket under random keys,
+pages get image addresses only from the Worker (never for a pruned strip), and
+the Worker deletes a strip's image the moment it is pruned.
+
+Free tier fit: R2 includes 10 GB storage and free egress; one upload per strip
+is far inside the monthly operation allowance.
+
+1. **Bucket + token.** `npx wrangler r2 bucket create burp-strips`, then an R2
+   API token with Object Read & Write on that bucket. Give the bucket public
+   access through a custom domain (recommended) or its `r2.dev` URL (rate
+   limited - fine for testing only).
+2. **Upload** (images checked out, from the repo root):
+   ```bash
+   pip install boto3 pillow
+   export R2_ACCOUNT_ID=... R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=...
+   python scripts/migrate_images_to_r2.py --dry-run   # writes archive/strips_manifest.json
+   python scripts/migrate_images_to_r2.py --apply     # upload + record keys in D1
+   ```
+   Already-pruned strips are never uploaded. Resumable: re-run after a failure.
+   `worker/.r2_keys.json` (gitignored) maps dates to keys - delete it once
+   `--apply` has succeeded.
+3. **Worker.** In `worker/wrangler.toml` set `IMAGE_BASE` to the bucket's
+   public URL and uncomment the `[[r2_buckets]]` `STRIPS` block, then
+   `npx wrangler deploy`.
+4. **Pages.** Delete the PNGs and regenerate:
+   ```bash
+   git rm -r --cached -q archive/*/strips && rm -rf archive/*/strips
+   python recreate_garfield_archive.py --output-dir archive --rebuild-index
+   git add archive/strips_manifest.json archive && git commit -m "Serve strip art from R2"
+   ```
+   Month pages now carry `<img data-r2="DATE">` with no address; the browser
+   fills it from `/month`. Check a few month pages and Burp vs. Burp before
+   going on.
+5. **History** (cannot be undone): `scripts/purge_strip_history.sh` rewrites
+   all history without the PNGs in a separate mirror clone and force-pushes
+   only after you type the repo name. Then re-clone everywhere and ask GitHub
+   Support to purge cached views.
+
+Afterwards, `POST /admin/purge-images` (Bearer `ADMIN_TOKEN`) deletes any
+pruned strip's object that a failed delete left behind.
 
 ## License
 

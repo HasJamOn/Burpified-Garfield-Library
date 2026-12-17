@@ -47,7 +47,9 @@ jobs:
       # (index + 583 month pages + burp + copyright) from the committed strips,
       # so any template/page drift fails the PR instead of the live site.
       - name: Install generator dependencies
-        run: pip install pillow
+        # numpy: panel_fit.py's no-numpy fallback fails 6 panel-fit checks
+        # (pre-existing); the real pipeline runs with numpy, so CI does too.
+        run: pip install pillow numpy
 
       # Image-pipeline unit tests on SYNTHETIC fixtures only (no real strip
       # art): panel detection, the never-stretch/never-crop fit rule, the

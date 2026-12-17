@@ -167,7 +167,9 @@
   var votedQueried = false;
   var $ = function (id) { return document.getElementById(id); };
 
-  function srcOf(date) { return date.slice(0, 4) + "/strips/" + date + ".png"; }
+  // img: the Worker's R2 URL for the strip (stripView.image) once the art has
+  // left the repo; until then the relative repo path.
+  function srcOf(date, img) { return img || (date.slice(0, 4) + "/strips/" + date + ".png"); }
 
   function setStatus(msg, cls) {
     var el = $("status");
@@ -231,8 +233,8 @@
     var s = cur[i];
     $("label" + i).textContent = s.date;
     $("img" + i).alt = "Burpified Garfield " + s.date;
-    $("full" + i).href = srcOf(s.date);
-    armImage(i, srcOf(s.date));
+    $("full" + i).href = srcOf(s.date, s.image);
+    armImage(i, srcOf(s.date, s.image));
     $("rec" + i).innerHTML = recText(s);
     var bw = $("bw" + i);
     bw.setAttribute("data-id", s.date);
@@ -428,8 +430,8 @@
     $("lbimg").src = src; $("lbimg").alt = alt || "";
     $("lightbox").classList.add("open"); $("lightbox").classList.remove("native");
   }
-  $("img0").onclick = function () { if (cur) openLb(srcOf(cur[0].date), "Burpified Garfield " + cur[0].date); };
-  $("img1").onclick = function () { if (cur) openLb(srcOf(cur[1].date), "Burpified Garfield " + cur[1].date); };
+  $("img0").onclick = function () { if (cur) openLb(srcOf(cur[0].date, cur[0].image), "Burpified Garfield " + cur[0].date); };
+  $("img1").onclick = function () { if (cur) openLb(srcOf(cur[1].date, cur[1].image), "Burpified Garfield " + cur[1].date); };
   $("lightbox").onclick = function (e) {
     if (e.target.id === "lbimg") { $("lightbox").classList.toggle("native"); return; }
     $("lightbox").classList.remove("open", "native");

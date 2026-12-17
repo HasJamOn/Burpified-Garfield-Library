@@ -63,7 +63,7 @@ def main() -> None:
             else:
                 continue
             entries_rb[(y, m)].append((d, f"strips/{img.name}"))
-        rebuild_entries_from_output(args.output_dir)  # also re-injects the shared theme
+        entries_rb = rebuild_entries_from_output(args.output_dir)  # also re-injects the shared theme (+ R2 manifest strips)
         print(f"Rebuilt index for {sum(len(v) for v in entries_rb.values())} strip(s).")
         return
 
