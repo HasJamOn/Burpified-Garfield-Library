@@ -34,7 +34,22 @@ TOTAL_STRIPS = "17699"
 # open CORS. Unlisted origins get no Access-Control-Allow-Origin header.
 ALLOWED_ORIGIN = ""
 
+# Public base URL of the R2 bucket's custom domain / r2.dev URL, used to build
+# image URLs for strips whose art lives in R2 (strips.image_key). Leave empty
+# while the images are still served from the GitHub repo.
+IMAGE_BASE = ""
+
 # SALT is a secret, never a var:  npx wrangler secret put SALT
+# ADMIN_TOKEN (>=16 chars) enables POST /admin/prune and /admin/purge-images:
+#   npx wrangler secret put ADMIN_TOKEN
+
+# Community pruning deletes a pruned strip's image from this bucket. Create it
+# and upload the art first (image move to R2 is a separate, reviewed step), then
+# uncomment - deploying with a binding to a bucket that does not exist fails.
+#   npx wrangler r2 bucket create burp-strips
+# [[r2_buckets]]
+# binding = "STRIPS"
+# bucket_name = "burp-strips"
 
 # Workers Observability: request logs/metrics/traces in the Cloudflare dashboard.
 [observability]

@@ -24,6 +24,17 @@
   "use strict";
 
   var API = "https://burp-votes.yourmasterskell.workers.dev";
+  // Site root, derived from this script's own URL (".../assets/js/voting-client.js")
+  // so links work from archive/, archive/YYYY/ and the review page alike.
+  var SITE_ROOT = (function () {
+    try {
+      var src = (document.currentScript && document.currentScript.src) || "";
+      var i = src.indexOf("assets/js/voting-client.js");
+      return i > -1 ? src.slice(0, i) : "";
+    } catch (e) { return ""; }
+  })();
+  var EXPERIMENT_URL = SITE_ROOT + "archive/how-it-works.html";
+  var KEY_EXPERIMENT_SEEN = "burpSync.experimentSeen.v1";
   var KEY_PENDING = "burpSync.pending";
   var KEY_ANON = "burpSync.anon";
   var KEY_MIGRATED = "burpSync.migrated";
@@ -228,6 +239,12 @@
               lockStrip(entry.p.date, r.data.message);
               try { window.dispatchEvent(new CustomEvent("burpsync:duplicate", { detail: { date: entry.p.date } })); } catch (e) {}
             }
+          } else if (r.status === 410 || (r.data && r.data.code === "PRUNED")) {
+            // The community pruned this strip before the queued vote landed:
+            // nothing to retry, ever. Drop it and take the strip off the page.
+            var curP = pending();
+            writeJSON(KEY_PENDING, curP.filter(function (x) { return x.ts !== entry.ts; }));
+            if (entry.p && entry.p.date) markPruned(entry.p.date);
           } else if (r.status === 429 || r.status === 503 || (r.data && r.data.code)) {
             stopped = true;
             if (r.data && r.data.code === "RATE_LIMITED") {
@@ -415,6 +432,7 @@
       monthCache[ym] = { at: Date.now(), promise: Promise.resolve(d) };
       var vm = votedMap();
       d.strips.forEach(function (s) {
+        if (s.status === "pruned") { markPruned(s.date); return; }
         var el = document.querySelector('.burp[data-id="' + s.date + '"]');
         if (!el) return;
         paintBurp(el, s.haha || 0, s.no || 0, myChoiceOf(vm[s.date]));
@@ -442,7 +460,17 @@
     ".burp>.burp-q{font-style:italic;}",
     ".burp .ha,.burp .no{border:none;border-radius:5px;padding:.3rem .8rem;cursor:pointer;color:#fff;font:inherit;}",
     ".burp .ha{background:#1a7f37;}",
-    ".burp .no{background:#b00;}",
+    // No is orange: red is reserved for "pruned" across the site.
+    ".burp .no{background:#d97706;}",
+    ".strip.burp-pruned{opacity:.9;}",
+    ".strip.burp-pruned .burp-pruned-note{margin:.6rem 0;padding:1.1rem 1rem;border:2px dashed #b00;border-radius:8px;color:#b00;font-weight:600;text-align:center;}",
+    ".strip.burp-pruned .burp-pruned-note small{display:block;margin-top:.3rem;font-weight:400;opacity:.8;}",
+    ".strip.burp-pruned .burp-pruned-note a{color:inherit;}",
+    "#burp-experiment{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:9998;max-width:min(560px,calc(100% - 24px));" +
+      "background:#fff;color:#24292f;border:2px solid #b00;border-radius:10px;padding:.75rem 2.2rem .75rem .9rem;font-size:.9rem;line-height:1.45;box-shadow:0 6px 24px rgba(0,0,0,.18);}",
+    "#burp-experiment a{color:#b00;font-weight:600;}",
+    "#burp-experiment button{position:absolute;top:.35rem;right:.45rem;border:none;background:none;font-size:1.2rem;cursor:pointer;color:inherit;}",
+    "html.dark #burp-experiment{background:#1f2328;color:#e6edf3;}",
     ".burp .ha:disabled,.burp .no:disabled{opacity:.55;cursor:default;}",
     ".burp .burp-tally{color:inherit;opacity:.85;}",
   ].join("");
@@ -520,6 +548,49 @@
     });
   }
 
+  // ------------------------------------------------- community pruning (client side)
+  // The server decides; the page only reflects it. A pruned strip's image is
+  // removed from the DOM (not just hidden) and replaced by a short note, so
+  // the month page shows the archive shrinking as the community votes.
+  function markPruned(date, justNow) {
+    if (!document.getElementById || !/^\d{4}-\d{2}-\d{2}$/.test(date || "")) return;
+    var box = document.getElementById(date);
+    if (!box || box.getAttribute("data-pruned") === "1") return;
+    box.setAttribute("data-pruned", "1");
+    if (box.classList) box.classList.add("burp-pruned");
+    var imgs = box.querySelectorAll ? box.querySelectorAll("img") : [];
+    Array.prototype.forEach.call(imgs, function (im) { if (im.parentNode) im.parentNode.removeChild(im); });
+    var widget = box.querySelector ? box.querySelector(".burp") : null;
+    if (widget && widget.parentNode) widget.parentNode.removeChild(widget);
+    var note = document.createElement("div");
+    note.className = "burp-pruned-note";
+    note.innerHTML = (justNow ? "\ud83d\uddd1\ufe0f Your vote just pruned this strip." : "\ud83d\uddd1\ufe0f Pruned by the community.") +
+      "<small>" + escapeHtml(date) + " is gone for good. <a href=\"" + EXPERIMENT_URL + "\">How pruning works</a></small>";
+    box.appendChild(note);
+  }
+
+  // First visit: tell people the archive is a shrinking experiment before
+  // they start voting. Dismissal is remembered in this browser.
+  function showExperimentNotice() {
+    if (readJSON(KEY_EXPERIMENT_SEEN, false)) return;
+    if (!document.body || !document.createElement || !document.body.appendChild || document.getElementById("burp-experiment")) return;
+    var path = (typeof location !== "undefined" && location && location.pathname) || "";
+    if (/how-it-works\.html$/.test(path)) { writeJSON(KEY_EXPERIMENT_SEEN, true); return; }
+    var el = document.createElement("div");
+    el.id = "burp-experiment";
+    el.setAttribute("role", "status");
+    el.innerHTML =
+      "<b>\ud83e\uddea This archive is shrinking on purpose.</b> Every strip is on trial: your Haha/No votes decide " +
+      "whether it stays or gets <b style=\"color:#b00\">pruned</b> for good. " +
+      "<a href=\"" + EXPERIMENT_URL + "\">How the experiment works</a>";
+    var x = document.createElement("button");
+    x.setAttribute("aria-label", "Dismiss");
+    x.textContent = "\u00d7";
+    x.onclick = function () { writeJSON(KEY_EXPERIMENT_SEEN, true); if (el.parentNode) el.parentNode.removeChild(el); };
+    el.appendChild(x);
+    document.body.appendChild(el);
+  }
+
   function emit(name, detail) {
     try { window.dispatchEvent(new CustomEvent(name, { detail: detail })); } catch (e) {}
   }
@@ -548,11 +619,18 @@
         var chain = (c.haha !== null && c.no !== null)
           ? Promise.resolve(c)
           : fetchStripCounts(date).then(function (c2) { return c2.haha !== null ? c2 : c; });
+        var status = d.strip && d.strip.status;
         return chain.then(function (cc) {
-          var res = { ok: true, date: date, haha: cc.haha, no: cc.no, choice: choice };
+          var res = { ok: true, date: date, haha: cc.haha, no: cc.no, choice: choice, status: status };
           emit("burp:voted", res);
           return res;
         });
+      }
+      if (r.status === 410 || d.code === "PRUNED") {
+        // Pruned before this vote arrived: nothing was counted, nothing to queue.
+        markPruned(date);
+        emit("burp:pruned", { date: date });
+        return { ok: false, pruned: true, date: date, haha: null, no: null, choice: null };
       }
       if (r.status === 200 && d.ok && d.duplicate) {
         vm[date] = "server"; writeJSON(KEY_VOTED, vm);
@@ -608,9 +686,14 @@
         vm[date] = choice; writeJSON(KEY_VOTED, vm);
         sessionVoted[date] = true;
         var c = countsOf(d.strip);
-        var res = { ok: true, changed: true, date: date, haha: c.haha, no: c.no, choice: choice };
+        var res = { ok: true, changed: true, date: date, haha: c.haha, no: c.no, choice: choice, status: d.strip && d.strip.status };
         emit("burp:voted", res);
         return res;
+      }
+      if (r.status === 410 || d.code === "PRUNED") {
+        markPruned(date);
+        emit("burp:pruned", { date: date });
+        return { ok: false, pruned: true, date: date, haha: null, no: null, choice: prev };
       }
       if (r.status === 200 && d.ok && d.duplicate) {
         // No switch happened; trust the server's record of our choice.
@@ -655,6 +738,7 @@
       monthCache[ym] = { at: Date.now(), promise: Promise.resolve(d) };
       var vmx = votedMap();
       d.strips.forEach(function (s) {
+        if (s.status === "pruned") { markPruned(s.date); return; }
         var el = document.querySelector('.burp[data-id="' + s.date + '"]');
         if (!el) return;
         // Skip dates voted this session: their widget already shows the
@@ -684,6 +768,13 @@
       el.setAttribute("data-no", en);
     }
     voteBurp(date, choice).then(function (res) {
+      if (res.pruned) return; // markPruned already replaced the strip
+      if (res.status === "pruned") {
+        // This very vote tipped it over: show the result, then remove it.
+        paintBurp(el, res.haha, res.no, res.choice);
+        markPruned(date, true);
+        return;
+      }
       var mine = res.choice || myChoiceOf(votedMap()[date]);
       paintBurp(el, res.haha, res.no, mine,
         res.duplicate && !mine ? "This strip already has your vote." : null);
@@ -705,6 +796,7 @@
     migrateOnce();
     warmMonthCache();
     bindBurpWidgets();
+    showExperimentNotice();
     if (pending().length) flush();
     // Arm the retry sweep unconditionally: the queue is usually empty at boot
     // and fills with the visitor's first vote minutes later.
@@ -748,6 +840,20 @@
     // Shared widget API (month pages bind automatically at boot; burp.html
     // drives the same flow for its dynamic bout cards).
     bindBurpWidgets: bindBurpWidgets,
+    // Community pruning: one random pending strip (skip = recent dates) and
+    // the approved-only gallery.
+    reviewNext: function (skip) {
+      var q = skip && skip.length ? "?skip=" + encodeURIComponent(skip.slice(-20).join(",")) : "";
+      return fetch(API + "/queue" + q, { headers: { accept: "application/json" }, cache: "no-store" })
+        .then(function (res) { return res.json().catch(function () { return {}; }); });
+    },
+    gallery: function (page) {
+      return fetch(API + "/strips?page=" + (page || 1), { headers: { accept: "application/json" } })
+        .then(function (res) { return res.json().catch(function () { return {}; }); });
+    },
+    markPruned: markPruned,
+    experimentUrl: EXPERIMENT_URL,
+    siteRoot: SITE_ROOT,
     paintBurp: paintBurp,
     voteBurp: voteBurp,
     tallyText: tallyText,

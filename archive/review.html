@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <script>try{var _t=localStorage.getItem("burpTheme");if(_t==="dark"||(_t===null&&(localStorage.getItem("burpDark.v1")==="1"||(window.matchMedia&&matchMedia("(prefers-color-scheme: dark)").matches))))document.documentElement.classList.add("dark");}catch(e){}</script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Review Queue - Burpified Garfield Library</title>
+  <style>
+    body { font-family: Georgia, serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; background: #fafafa; color: #222; line-height: 1.55; }
+    .site-header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 0.75rem 1rem; padding: 0.75rem 1rem; margin-bottom: 1.5rem;
+      background: #fff; border: 1px solid #ddd; border-radius: 10px;
+      box-shadow: 0 1px 3px rgba(0,0,0,.05);
+    }
+    .site-header .brand { font-weight: bold; font-size: 1.05rem; color: #222; text-decoration: none; }
+    .site-header .brand:hover { color: #1565c0; }
+    .site-header .nav-links { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.75rem; }
+    .site-header .nav-links a { color: #0645ad; text-decoration: none; padding: 0.32rem 0.6rem; border-radius: 6px; font-size: 0.94rem; }
+    .site-header .nav-links a:hover { background: #eef4ff; }
+    .site-header .nav-links a.active { font-weight: bold; background: #eef4ff; color: #0b3c91; }
+    .site-header .nav-links a.nav-cta {
+      color: #fff; font-weight: bold; padding: 0.42rem 0.9rem; border-radius: 8px;
+      background: linear-gradient(180deg, #2176d2, #1565c0);
+      box-shadow: 0 2px 5px rgba(21,101,192,.28);
+    }
+    .site-header .nav-links a.nav-cta:hover { filter: brightness(1.08); }
+    main { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1.5rem; }
+    h1 { color: #b00; margin-top: 0; }
+    a { color: #0645ad; }
+    .pr { color: #d32f2f; }
+    .rq { text-align: center; position: relative; }
+    .rq-date { font-weight: bold; margin: .25rem 0 .75rem; }
+    .rq-img img { max-width: 100%; height: auto; border: 1px solid #ddd; }
+    .rq-buttons { display: flex; justify-content: center; gap: .6rem; margin: .9rem 0 .3rem; }
+    .rq-buttons button, .rq-skip { border: none; border-radius: 6px; padding: .55rem 1.3rem; font: inherit; font-size: 1.05rem; cursor: pointer; color: #fff; }
+    .rq-ha { background: #1a7f37; }
+    .rq-no { background: #d97706; }
+    .rq-skip { background: #6e7781; }
+    .rq-buttons button:disabled { opacity: .5; cursor: default; }
+    .rq-status { min-height: 1.5em; }
+    .rq-status.pruned { color: #d32f2f; font-weight: bold; }
+    .rq-gallery { display: grid; gap: 1rem; }
+    .rq-gallery figure { margin: 0; }
+    .rq-gallery img { max-width: 100%; height: auto; border: 1px solid #ddd; }
+    .rq-gallery figcaption { font-size: .85rem; color: #57606a; }
+  </style>
+
+  <link rel="stylesheet" href="../assets/css/theme.css">
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="index.html">Burpified Garfield Library</a>
+    <nav class="nav-links" aria-label="Primary navigation">
+      <a href="index.html">Archive Index</a>
+      <a href="burp.html" class="nav-cta">Burp vs. Burp</a>
+      <a href="privacy.html">Privacy</a>
+      <a href="copyright.html">Copyright</a>
+      <a href="behind-the-burps.html">Behind the Burps</a>
+      <a href="review.html" class="active" aria-current="page">Review Queue</a>
+      <a href="how-it-works.html">The Experiment</a>
+    </nav>
+  </header>
+  <main class="doc">
+    <h1>Review Queue</h1>
+    <p>One strip at a time, picked at random from the strips still on trial. Haha keeps it alive, No pushes it toward the <b class="pr">prune</b>. <a href="how-it-works.html">The rules</a></p>
+
+    <section id="rq" class="rq" aria-live="polite">
+      <p class="rq-date" id="rq-date">Loading a strip&hellip;</p>
+      <div class="rq-img" id="rq-img"></div>
+      <div class="rq-buttons">
+        <button type="button" class="rq-ha" id="rq-ha" disabled>Haha</button>
+        <button type="button" class="rq-no" id="rq-no" disabled>No</button>
+        <button type="button" class="rq-skip" id="rq-skip" disabled>Skip</button>
+      </div>
+      <p class="rq-status" id="rq-status"></p>
+      <!-- honeypot: real visitors never fill this -->
+      <input type="text" id="rq-website" name="website" tabindex="-1" autocomplete="off" aria-hidden="true" style="position:absolute;left:-9999px;">
+    </section>
+
+    <h2 id="gallery">Community gallery</h2>
+    <p>Strips the community has approved, most Hahas first.</p>
+    <div id="rq-gallery" class="rq-gallery"></div>
+    <p><button type="button" id="rq-more" class="rq-skip" hidden>Load more</button></p>
+  <footer style="margin-top: 3rem; padding: 1.25rem 1rem; border-top: 3px solid #b00; background: #fff; text-align: center;">
+    <span style="color: #555; font-size: 0.85rem;">Garfield &copy; Jim Davis / Paws, Inc. Strips shown in altered/transformative form.</span>
+    <span style="display: block; margin-top: 0.4rem; color: #555; font-size: 0.85rem;"><a href="copyright.html">Copyright &amp; Takedown</a> &middot; <a href="how-it-works.html">The Experiment</a> &middot; <a href="index.html">Archive Index</a> &middot; <a href="burp.html">Burp vs. Burp</a> &middot; <a href="behind-the-burps.html">Behind the Burps</a></span>
+    <div id="vote-breakdown" class="vote-breakdown" data-vote-breakdown></div>
+  </footer>
+
+  <script src="../assets/js/theme.js" defer></script>
+  <script src="../assets/js/voting-client.js" defer></script>
+  <script src="../assets/js/vote-breakdown.js" defer></script>
+  <script src="../assets/js/review-queue.js" defer></script>
+</body>
+</html>

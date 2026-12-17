@@ -121,7 +121,49 @@ python scripts/test_panel_fit.py # image-pipeline tests: panel detection,
                                  # master-fit rule, border guards (synthetic
                                  # fixtures only - never commit real strip art
                                  # as a test fixture)
+node scripts/test_leaderboard_e2e.js  # real Worker + real SQLite: boards,
+                                      # duels, pruning rules, queue, gallery
 ```
+
+### Community pruning ("The Burp Experiment")
+
+Every strip has a `status`: `pending` (on trial), `approved` or `pruned`.
+The rules run in the `strips_status` SQLite trigger (`worker/schema.sql`), in
+the same transaction as each vote, vote change or imported vote:
+
+| Rule | Result |
+| --- | --- |
+| `haha - no <= -5` at any point | pruned (fast track) |
+| 10+ votes and `haha / total >= 60%` | approved |
+| 10+ votes and below 60% | pruned |
+
+There is no time-based expiry. Pruned is final: the Worker refuses further
+votes and duels on a pruned strip (`410 PRUNED`), leaves it off every board,
+the duel picker and the Review Queue, and month pages swap it for a
+"Pruned by the community" note. The footer Vote Breakdown Bar shows pruned
+strips as a red segment with a red count (No is orange). Visitors see a
+first-visit notice and the rules on `archive/how-it-works.html`; the Review
+Queue and approved gallery are on `archive/review.html`.
+
+New Worker routes: `GET /queue` (one random pending strip), `GET /strips`
+(approved only), and `POST /admin/prune` / `POST /admin/purge-images`
+(Bearer `ADMIN_TOKEN` secret; 404 without it) for takedown requests.
+
+**Deploying to an existing database** (in this order):
+
+```bash
+cd worker
+npx wrangler d1 execute burp-votes --remote --file migrations/0003_strip_status_pruning.sql
+openssl rand -hex 24 | npx wrangler secret put ADMIN_TOKEN   # optional, for /admin/*
+npx wrangler deploy
+```
+
+**Images still live in this repo**, so a pruned strip's PNG is still
+reachable by direct URL and in git history. Once the art is moved to an R2
+bucket (with unguessable `strips.image_key` names) and the `STRIPS` binding in
+`wrangler.toml` is enabled, the Worker deletes a strip's image the moment it
+is pruned. That move, the month-page image URLs and the git-history purge are
+a separate, reviewed step.
 
 ## License
 

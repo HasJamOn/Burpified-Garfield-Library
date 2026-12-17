@@ -955,7 +955,7 @@ function pendingOf(sb) {
     const lb = sqlSeen.filter((s) => /LIMIT 50/.test(s));
     t("handler SQL: both boards select burp_haha+burp_no",
       lb.length === 2 && lb.every((s) => /burp_haha/.test(s) && /burp_no/.test(s)));
-    const dp = sqlSeen.filter((s) => /WHERE id IN \(\?, \?\)|WHERE id IN \(1, 2\)/.test(s));
+    const dp = sqlSeen.filter((s) => /FROM strips WHERE status != 'pruned'/.test(s));
     t("handler SQL: duel-pair selects burp_haha+burp_no",
       dp.length >= 2 && dp.every((s) => /burp_haha/.test(s) && /burp_no/.test(s)));
   }

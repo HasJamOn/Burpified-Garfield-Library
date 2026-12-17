@@ -4,10 +4,12 @@
  * A compact horizontal bar + legend showing how the whole archive (all
  * 17,699 strips) splits by shared verdict:
  *   green  strips with more Hahas   (haha > no)
- *   red    strips with more Nos     (no  > haha)
+ *   orange strips with more Nos     (no  > haha)
  *   grey   strips with no votes yet (haha = 0 and no = 0)
+ *   red    strips the community has PRUNED (gone for good, whatever their
+ *          tallies were - red is reserved for pruning site-wide)
  *   note   strips with an even split (haha = no > 0) are listed separately in
- *          the legend so green + red + grey + tied always equals the total.
+ *          the legend so green + orange + grey + red + tied = the total.
  *
  * Data comes from GET /stats on the shared Worker (a 1-row read of the
  * vote_breakdown counter row that D1 triggers maintain on every vote).
@@ -43,7 +45,7 @@
   var PERIODIC_MS = 5 * 60 * 1000; // gentle catch-up while the tab is open
   var VOTE_DEBOUNCE_MS = 250;    // coalesce bursts of confirmed votes
 
-  var state = null;       // {total, haha_wins, no_wins, unvoted, tied}
+  var state = null;       // {total, haha_wins, no_wins, unvoted, tied, pruned}
   var lastFetch = 0;      // ts of last network fetch (throttle bookkeeping)
   var inFlight = false;   // one /stats request at a time
   var refreshQueued = false;
@@ -85,7 +87,11 @@
     ".vote-breakdown .vb-bar{display:flex;height:10px;border-radius:6px;overflow:hidden;border:1px solid #d0d7de;background:#eef1f4;}",
     ".vote-breakdown .vb-seg{display:block;height:100%;min-width:0;}",
     ".vote-breakdown .vb-haha{background:#1a7f37;}",
-    ".vote-breakdown .vb-no{background:#b00;}",
+    ".vote-breakdown .vb-no{background:#d97706;}",
+    ".vote-breakdown .vb-pruned{background:#b00;}",
+    ".vote-breakdown .vb-pruned-count{color:#d32f2f;font-weight:700;}",
+    ".vote-breakdown .vb-pruned-count a{color:inherit;}",
+    "html.dark .vote-breakdown .vb-pruned-count{color:#ff6b6b;}",
     ".vote-breakdown .vb-none{background:#d0d7de;}",
     ".vote-breakdown .vb-legend{margin:.45rem 0 0;font-size:.78rem;line-height:1.6;color:#57606a;text-align:center;}",
     ".vote-breakdown .vb-dot{display:inline-block;width:.62em;height:.62em;border-radius:2px;margin-right:.28em;vertical-align:baseline;}",
@@ -127,6 +133,7 @@
       ["vb-haha", state.haha_wins],
       ["vb-no", state.no_wins],
       ["vb-none", state.unvoted],
+      ["vb-pruned", state.pruned],
     ];
     var bar = '<div class="vb-bar" aria-hidden="true">';
     for (var i = 0; i < segs.length; i++) {
@@ -138,6 +145,9 @@
       '<span class="vb-dot vb-haha"></span>More Hahas <strong>' + fmt(state.haha_wins) + "</strong> (" + pct(state.haha_wins, t) + "%)" +
       ' &middot; <span class="vb-dot vb-no"></span>More Nos <strong>' + fmt(state.no_wins) + "</strong> (" + pct(state.no_wins, t) + "%)" +
       ' &middot; <span class="vb-dot vb-none"></span>Unvoted <strong>' + fmt(state.unvoted) + "</strong> (" + pct(state.unvoted, t) + "%)" +
+      ' &middot; <span class="vb-pruned-count"><span class="vb-dot vb-pruned"></span>' +
+      '<a href="' + esc(experimentUrl()) + '" title="Strips the community voted out - permanently deleted">Pruned</a> <strong>' +
+      fmt(state.pruned) + "</strong> (" + pct(state.pruned, t) + "%)</span>" +
       " &middot; " + fmt(t) + " strips";
     if (state.tied) {
       legend +=
@@ -159,6 +169,7 @@
       no_wins: b.no_wins || 0,
       unvoted: b.unvoted || 0,
       tied: b.tied || 0,
+      pruned: b.pruned || 0,
     };
   }
 
@@ -202,7 +213,11 @@
 
   // classify() bucket names -> vote_breakdown column names.
   // "none" is classify()'s name for zero-vote strips; the column is unvoted.
-  var STATE_KEY = { haha: "haha_wins", no: "no_wins", none: "unvoted", unvoted: "unvoted", tied: "tied" };
+  var STATE_KEY = { haha: "haha_wins", no: "no_wins", none: "unvoted", unvoted: "unvoted", tied: "tied", pruned: "pruned" };
+
+  function experimentUrl() {
+    return (window.BurpSync && window.BurpSync.experimentUrl) || "how-it-works.html";
+  }
 
   // Debounced, forced re-sync: used after any vote the server accepted.
   var resyncTimer = null;
@@ -222,7 +237,9 @@
     if (state && !d.duplicate && d.haha !== null && d.haha !== undefined && d.no !== null && d.no !== undefined) {
       var oldH = d.haha - (d.choice === "haha" ? 1 : 0);
       var oldN = d.no - (d.choice === "no" ? 1 : 0);
-      var from = classify(oldH, oldN), to = classify(d.haha, d.no);
+      var from = classify(oldH, oldN);
+      // A vote that pruned the strip moves it to the red bucket.
+      var to = d.status === "pruned" ? "pruned" : classify(d.haha, d.no);
       if (from !== to) {
         var fk = STATE_KEY[from], tk = STATE_KEY[to];
         state[fk] = Math.max(0, (state[fk] || 0) - 1);
@@ -246,6 +263,7 @@
     window.addEventListener("burp:voted", onBurpVoted);
     window.addEventListener("burpsync:duel-voted", onSynced);
     window.addEventListener("burpsync:synced", onSynced);
+    window.addEventListener("burp:pruned", onSynced);
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "visible" && Date.now() - lastFetch >= VISIBILITY_MIN_MS) fetchStats(false);
     });
