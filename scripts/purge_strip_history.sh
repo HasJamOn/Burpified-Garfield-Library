@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Remove every strip PNG from the repository's ENTIRE git history.
+# Remove the images of PRUNED strips (strip PNGs no longer in the current
+# tree - the daily prune sync deletes them) from the repository's ENTIRE git
+# history. Strips still on the site are never touched.
 #
 # THIS CANNOT BE UNDONE. It rewrites every commit and force-pushes over
 # GitHub. Run it only after:
@@ -10,9 +12,10 @@
 #   4. you have a private offline backup of archive/*/strips if you want one.
 #
 # What it does: makes a fresh mirror clone in a temp folder (your working copy
-# is never touched), strips archive/*/strips/*.png from all history with
-# git-filter-repo, shows you the size before/after, and force-pushes only
-# after you type the repo name.
+# is never touched), lists every strip PNG path that exists somewhere in
+# history but NOT in the default branch's current tree, removes exactly those
+# paths from all history with git-filter-repo, checks no current strip was
+# lost, and force-pushes only after you type the repo name.
 #
 # Afterwards, things this script cannot do for you:
 #   - Every existing clone and fork keeps the old history. Delete your own
@@ -36,17 +39,24 @@ git clone --mirror "${URL}" "${WORK}/repo.git"
 cd "${WORK}/repo.git"
 
 before="$(git count-objects -vH | awk '/size-pack/ {print $2, $3}')"
-pngs="$(git log --all --name-only --pretty=format: | grep -cE '^archive/[0-9]{4}/strips/.*\.png$' || true)"
-echo "pack size before: ${before}; strip PNG paths in history: ${pngs}"
+head_ref="$(git symbolic-ref --short HEAD)"
+git ls-tree -r --name-only "$head_ref" -- archive | grep -E '^archive/[0-9]{4}/strips/[^/]+\.png$' | sort -u > ../current.txt
+git log --all --name-only --pretty=format: | grep -E '^archive/[0-9]{4}/strips/[^/]+\.png$' | sort -u > ../history.txt
+comm -13 ../current.txt ../history.txt > ../pruned_paths.txt
+n_live=$(wc -l < ../current.txt); n_gone=$(wc -l < ../pruned_paths.txt)
+echo "pack size before: ${before}; live strips: ${n_live}; pruned images in history: ${n_gone}"
+[ "${n_gone}" -gt 0 ] || { echo "no pruned images in history - nothing to do"; exit 0; }
 
-git filter-repo --force --invert-paths --path-glob 'archive/*/strips/*.png'
+git filter-repo --force --invert-paths --paths-from-file ../pruned_paths.txt
 
 git reflog expire --expire=now --all
 git gc --prune=now --aggressive
 after="$(git count-objects -vH | awk '/size-pack/ {print $2, $3}')"
-left="$(git log --all --name-only --pretty=format: | grep -cE '^archive/[0-9]{4}/strips/.*\.png$' || true)"
-echo "pack size after:  ${after}; strip PNG paths left: ${left}"
-[ "${left}" = "0" ] || { echo "PNG paths still present - not pushing"; exit 1; }
+git ls-tree -r --name-only "$head_ref" -- archive | grep -E '^archive/[0-9]{4}/strips/[^/]+\.png$' | sort -u > ../current_after.txt
+cmp -s ../current.txt ../current_after.txt || { echo "live strips changed - NOT pushing"; exit 1; }
+left=$(git log --all --name-only --pretty=format: | grep -Fxf ../pruned_paths.txt | wc -l || true)
+echo "pack size after:  ${after}; pruned images left in history: ${left}"
+[ "${left}" = "0" ] || { echo "pruned images still present - not pushing"; exit 1; }
 
 echo
 echo "About to FORCE-PUSH rewritten history to ${REPO}. This cannot be undone."
